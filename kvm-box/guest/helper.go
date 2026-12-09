@@ -119,6 +119,10 @@ func main() {
 			shieldCompute(w, r)
 			return
 		}
+		if r.URL.Path == "/moonlight" {
+			moonlightPage(w, r)
+			return
+		}
 		if r.URL.Path == "/api/moonlight/pair" {
 			moonlightPair(w, r)
 			return

@@ -258,7 +258,7 @@ label{display:block;font-size:.9rem;margin-bottom:6px}
 input[type=password]{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--text);font:inherit}
 input[type=password]:focus{outline:2px solid var(--accent);outline-offset:1px}
 button{margin-top:16px;width:100%;padding:10px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
-.problem{color:var(--bad);margin:0 0 14px}
+.problem{color:var(--bad);margin:0 0 14px}.hint{margin:16px 0 0}a{color:var(--accent)}
 </style></head><body><main>
 <h1>KVM Box</h1><p>Sign in to open the desktop.</p>
 ` + msg + `<form method="post" action="/signin">
@@ -266,6 +266,6 @@ button{margin-top:16px;width:100%;padding:10px;border:0;border-radius:8px;backgr
 <label for="password">Owner password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
 <button type="submit">Sign in</button>
-</form></main></body></html>
+</form><p class="hint">Streaming with Moonlight? After signing in, pair it at <a href="/moonlight">/moonlight</a>.</p></main></body></html>
 `))
 }

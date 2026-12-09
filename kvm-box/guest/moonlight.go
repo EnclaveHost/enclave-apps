@@ -95,6 +95,65 @@ func moonlightTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 // Sunshine's admin credential never leaves the guest. Only its PIN operation is exposed.
+var (
+	sunshineAPI          = "https://127.0.0.1:47990"
+	sunshinePasswordFile = "/run/sunshine-password"
+)
+
+// pairSunshine hands a Moonlight client's PIN to Sunshine for the ONE pairing it is waiting on. -> HTTP status, reply JSON
+func pairSunshine(pin, name string) (int, []byte) {
+	if len(pin) != 4 {
+		return 400, []byte(`{"status":false,"error":"The PIN is the four digits Moonlight shows."}`)
+	}
+	for _, digit := range pin {
+		if digit < '0' || digit > '9' {
+			return 400, []byte(`{"status":false,"error":"The PIN is the four digits Moonlight shows."}`)
+		}
+	}
+	if name == "" {
+		name = "KVM Box owner"
+	}
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	pass, err := os.ReadFile(sunshinePasswordFile)
+	if err != nil {
+		return 503, []byte(`{"status":false,"error":"Sunshine is not ready yet. Try again in a minute."}`)
+	}
+	// Loopback inside this measured guest; Sunshine uses a locally generated cert.
+	c := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	pending, _ := http.NewRequest("GET", sunshineAPI+"/api/pin", nil)
+	pending.SetBasicAuth("owner", strings.TrimSpace(string(pass)))
+	list, e := c.Do(pending)
+	if e != nil {
+		return 503, []byte(`{"status":false,"error":"Sunshine is unavailable."}`)
+	}
+	var requests struct {
+		Pairings []struct {
+			ID string `json:"id"`
+		} `json:"pairings"`
+	}
+	e = json.NewDecoder(io.LimitReader(list.Body, 4096)).Decode(&requests)
+	list.Body.Close()
+	if e != nil || list.StatusCode != 200 {
+		return 502, []byte(`{"status":false,"error":"The pending pairing could not be read."}`)
+	}
+	if len(requests.Pairings) != 1 {
+		return 409, []byte(`{"status":false,"error":"Start pairing in one Moonlight client, then submit its PIN."}`)
+	}
+	payload, _ := json.Marshal(map[string]string{"pairing_id": requests.Pairings[0].ID, "pin": pin, "name": name})
+	req, _ := http.NewRequest("POST", sunshineAPI+"/api/pin", strings.NewReader(string(payload)))
+	req.SetBasicAuth("owner", strings.TrimSpace(string(pass)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return 503, []byte(`{"status":false,"error":"Sunshine is unavailable."}`)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, body
+}
+
 func moonlightPair(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" || r.Header.Get("X-KVM-Box-Request") != "1" {
 		http.Error(w, "Explicit POST required", 403)
@@ -105,65 +164,16 @@ func moonlightPair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request", 400)
 		return
 	}
-	pass, err := os.ReadFile("/run/sunshine-password")
-	if err != nil {
-		http.Error(w, "Sunshine not ready", 503)
-		return
-	}
 	var input struct {
 		Pin  string `json:"pin"`
 		Name string `json:"name"`
 	}
-	if json.Unmarshal(body, &input) != nil || len(input.Pin) != 4 {
+	if json.Unmarshal(body, &input) != nil {
 		http.Error(w, "Invalid PIN", 400)
 		return
 	}
-	for _, digit := range input.Pin {
-		if digit < '0' || digit > '9' {
-			http.Error(w, "Invalid PIN", 400)
-			return
-		}
-	}
-	if input.Name == "" {
-		input.Name = "KVM Box owner"
-	}
-	// Loopback inside this measured guest; Sunshine uses a locally generated cert.
-	c := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
-	pending, _ := http.NewRequest("GET", "https://127.0.0.1:47990/api/pin", nil)
-	pending.SetBasicAuth("owner", strings.TrimSpace(string(pass)))
-	list, e := c.Do(pending)
-	if e != nil {
-		http.Error(w, "Sunshine unavailable", 503)
-		return
-	}
-	var requests struct {
-		Pairings []struct {
-			ID string `json:"id"`
-		} `json:"pairings"`
-	}
-	e = json.NewDecoder(io.LimitReader(list.Body, 4096)).Decode(&requests)
-	list.Body.Close()
-	if e != nil || list.StatusCode != 200 {
-		http.Error(w, "Cannot read pending pairing", 502)
-		return
-	}
-	if len(requests.Pairings) != 1 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(409)
-		io.WriteString(w, `{"status":false,"error":"Start pairing in one Moonlight client, then submit its PIN."}`)
-		return
-	}
-	payload, _ := json.Marshal(map[string]string{"pairing_id": requests.Pairings[0].ID, "pin": input.Pin, "name": input.Name})
-	req, _ := http.NewRequest("POST", "https://127.0.0.1:47990/api/pin", strings.NewReader(string(payload)))
-	req.SetBasicAuth("owner", strings.TrimSpace(string(pass)))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.Do(req)
-	if err != nil {
-		http.Error(w, "Sunshine unavailable", 503)
-		return
-	}
-	defer resp.Body.Close()
+	status, reply := pairSunshine(input.Pin, input.Name)
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, io.LimitReader(resp.Body, 4096))
+	w.WriteHeader(status)
+	w.Write(reply)
 }
