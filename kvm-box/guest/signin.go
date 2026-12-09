@@ -27,7 +27,8 @@ const (
 	failureWindow  = 10 * time.Minute
 	freeFailures   = 5               // wrong passwords allowed in a window before attempts are spaced out
 	failureSpacing = 2 * time.Second // the space between attempts after that
-	landingPage    = "/vnc.html?autoconnect=true&resize=remote"
+	landingPage    = "/"             // the home screen (homepage.go): the desktop, Moonlight, sign out
+	desktopPage    = "/vnc.html?autoconnect=true&resize=remote"
 )
 
 type ownerAuth struct {

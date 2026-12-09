@@ -104,7 +104,7 @@ func main() {
 			return
 		}
 		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			http.Redirect(w, r, landingPage, http.StatusSeeOther)
+			homePage(w, r)
 			return
 		}
 		if r.URL.Path == "/compute/" || strings.HasPrefix(r.URL.Path, "/compute/") {

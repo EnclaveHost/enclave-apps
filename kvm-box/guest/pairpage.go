@@ -98,7 +98,7 @@ a{color:var(--accent)}
 <input id="name" name="name" maxlength="64" autocomplete="off" placeholder="My laptop">
 <button type="submit">Pair</button>
 </form>
-<p>Pairing lasts until KVM Box restarts: it keeps nothing between starts. <a href="/vnc.html?autoconnect=true&amp;resize=remote">Back to the desktop</a></p>
+<p>Pairing lasts until KVM Box restarts: it keeps nothing between starts. <a href="/">Back to KVM Box</a></p>
 </main></body></html>
 `))
 }
