@@ -208,7 +208,9 @@ func signinPage(w http.ResponseWriter, status int, next, problem string) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	h.Set("Referrer-Policy", "no-referrer")
+	// same-origin, not no-referrer: under no-referrer a browser sends "Origin: null" with the form, and the gateway
+	// rightly refuses a request whose origin is not this site's
+	h.Set("Referrer-Policy", "same-origin")
 	w.WriteHeader(status)
 	msg := ""
 	if problem != "" {

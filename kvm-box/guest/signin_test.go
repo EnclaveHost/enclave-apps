@@ -244,3 +244,23 @@ func TestPageEscapesWhatItEchoes(t *testing.T) {
 		t.Fatal("no content security policy")
 	}
 }
+
+// A browser sends "Origin: null" with a form posted from a page whose referrer policy is no-referrer, and the gateway
+// refuses that. The page must therefore let the browser name this site as the form's origin.
+func TestTheFormIsPostedWithThisSitesOrigin(t *testing.T) {
+	w := httptest.NewRecorder()
+	signinPage(w, 200, landingPage, "")
+	if p := w.Header().Get("Referrer-Policy"); p == "no-referrer" || p == "" {
+		t.Fatalf("referrer policy %q makes a browser post the form with Origin: null", p)
+	}
+	a, _ := testAuth()
+	r := httptest.NewRequest("POST", "https://box.example/signin", strings.NewReader("password="+url.QueryEscape(testPassword)))
+	r.Host = "box.example"
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "null")
+	rec := httptest.NewRecorder()
+	gate(a).ServeHTTP(rec, r)
+	if rec.Code != 403 {
+		t.Fatalf("a null origin should still be refused, got %d", rec.Code)
+	}
+}
