@@ -84,6 +84,7 @@ func main() {
 		}
 	}
 	auth := newOwnerAuth(wanted)
+	go followSecrets(auth, secretsURL, time.Sleep)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// a request another site's page makes on the owner's behalf is refused before anything else, sign-in included
 		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host && origin != "http://"+r.Host {

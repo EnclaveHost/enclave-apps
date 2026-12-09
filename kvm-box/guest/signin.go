@@ -31,7 +31,8 @@ const (
 )
 
 type ownerAuth struct {
-	wanted   []byte // sha256 of the owner's password
+	wanted   []byte // sha256 of the owner's password; replaced when the deployment's Secrets name one (secrets.go)
+	source   string // where wanted came from: "build" or "secrets"
 	mu       sync.Mutex
 	sessions map[string]time.Time // token -> expiry
 	failures []time.Time
@@ -39,12 +40,36 @@ type ownerAuth struct {
 }
 
 func newOwnerAuth(wanted []byte) *ownerAuth {
-	return &ownerAuth{wanted: wanted, sessions: map[string]time.Time{}, now: time.Now}
+	return &ownerAuth{wanted: wanted, source: "build", sessions: map[string]time.Time{}, now: time.Now}
 }
 
 func (a *ownerAuth) passwordRight(pass string) bool {
 	sum := sha256.Sum256([]byte(pass))
-	return subtle.ConstantTimeCompare(sum[:], a.wanted) == 1
+	a.mu.Lock()
+	wanted := a.wanted
+	a.mu.Unlock()
+	return subtle.ConstantTimeCompare(sum[:], wanted) == 1
+}
+
+// setWanted: the owner's password from now on. A change signs everyone out: a session opened with the old password
+// is not one the owner's new password allowed.
+func (a *ownerAuth) setWanted(sum []byte, source string) (changed bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if subtle.ConstantTimeCompare(sum, a.wanted) == 1 && a.source == source {
+		return false
+	}
+	if subtle.ConstantTimeCompare(sum, a.wanted) != 1 {
+		a.sessions = map[string]time.Time{}
+	}
+	a.wanted, a.source = append([]byte{}, sum...), source
+	return true
+}
+
+func (a *ownerAuth) passwordSource() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.source
 }
 
 // authorized: a live session cookie, or the owner's Basic credentials from a client that sends them unasked.
@@ -161,7 +186,11 @@ func (a *ownerAuth) ServeSignin(w http.ResponseWriter, r *http.Request) {
 		}
 		if !a.passwordRight(r.PostForm.Get("password")) {
 			a.recordFailure()
-			signinPage(w, http.StatusUnauthorized, next, "That password is not right. It is the owner password set when this KVM Box image was built.")
+			why := "That password is not right. It is the owner password set when this KVM Box image was built; set KVMBOX_OWNER_PASSWORD in the deployment's Secrets to use your own."
+			if a.passwordSource() == "secrets" {
+				why = "That password is not right. It is KVMBOX_OWNER_PASSWORD in this deployment's Secrets."
+			}
+			signinPage(w, http.StatusUnauthorized, next, why)
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: a.newSession(), Path: "/", MaxAge: int(sessionTTL / time.Second),
