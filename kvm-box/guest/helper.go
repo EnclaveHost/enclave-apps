@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"enclave.host/isolation/m2/vsock"
 	"encoding/hex"
 	"encoding/json"
@@ -74,6 +72,7 @@ func main() {
 		computeDirector(r)
 		r.Host = "127.0.0.1:8765"
 		r.Header.Del("Authorization")
+		r.Header.Del("Cookie")
 		if token := r.Header.Get("X-Compute-Authorization"); token != "" {
 			r.Header.Set("Authorization", token)
 		}
@@ -84,16 +83,27 @@ func main() {
 			r.URL.Path = "/"
 		}
 	}
+	auth := newOwnerAuth(wanted)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, pass, ok := r.BasicAuth()
-		sum := sha256.Sum256([]byte(pass))
-		if !ok || user != "owner" || subtle.ConstantTimeCompare(sum[:], wanted) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="KVM Box"`)
-			http.Error(w, "Sign in as owner.", 401)
-			return
-		}
+		// a request another site's page makes on the owner's behalf is refused before anything else, sign-in included
 		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host && origin != "http://"+r.Host {
 			http.Error(w, "Origin refused", 403)
+			return
+		}
+		if r.URL.Path == "/signin" {
+			auth.ServeSignin(w, r)
+			return
+		}
+		if r.URL.Path == "/signout" {
+			auth.ServeSignout(w, r)
+			return
+		}
+		if !auth.authorized(r) {
+			refuse(w, r)
+			return
+		}
+		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			http.Redirect(w, r, landingPage, http.StatusSeeOther)
 			return
 		}
 		if r.URL.Path == "/compute/" || strings.HasPrefix(r.URL.Path, "/compute/") {
@@ -158,6 +168,7 @@ func main() {
 			return
 		}
 		r.Header.Del("Authorization")
+		r.Header.Del("Cookie")
 		r.Header.Del("X-Forwarded-For")
 		proxy.ServeHTTP(w, r)
 	})
