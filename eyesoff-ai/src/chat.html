@@ -466,6 +466,35 @@
   }
   /* where a loop stands, above the calls it has made so far */
   .toolhead { color: var(--text-3); font-size: 12px; padding: 0 2px 2px; }
+  /* a run of consecutive calls collapsed into one row of its own; expanding
+     it reveals the individual call rows below */
+  details.toolgroup {
+    font-size: 12.5px; border-radius: 10px; background: var(--hover);
+    border: 1px solid var(--border-soft);
+  }
+  details.toolgroup > summary {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    cursor: pointer; list-style: none;
+  }
+  details.toolgroup > summary::-webkit-details-marker { display: none; }
+  details.toolgroup > summary:hover { background: var(--hover); border-radius: 9px; }
+  details.toolgroup > summary .chev {
+    flex: none; color: var(--text-3); transition: transform .15s;
+  }
+  details.toolgroup[open] > summary .chev { transform: rotate(90deg); }
+  .toolgroup .tglbl {
+    flex: 1; min-width: 0; color: var(--text-2); font-size: 12px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .toolgroup .tms { color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
+  .toolgroup.err > summary .tglbl { color: var(--err); }
+  .toolgroup .trows { padding: 4px 0 0; display: flex; flex-direction: column; gap: 4px; }
+  /* a whole run of Thoughts and calls folded into one row ("Worked: ...");
+     opened, it holds the same blocks as before, inset a little */
+  details.workgroup > .trows { padding: 6px 8px 8px; }
+  details.workgroup .tlead { margin: 0; }
+  /* the call in flight, shown under its collapsed run while it runs */
+  details.toolcall.tpeek { margin-top: -2px; }
 
   /* subagents: one card each, nested by depth, the agent's own calls and
      live text inside. Its final message is what the parent read. */
@@ -2749,7 +2778,48 @@ async function setStoring(on) {
 $("storeToggle").addEventListener("click", () => setStoring(!storeOK));
 renderStoreToggle();
 
+// While a reply streams, persist() is called on every token. Each call
+// structured-clones the whole transcript into IndexedDB: on a long agent chat
+// (~3 MB of tool output) that is ~3 MB of fresh buffers per token, tens of
+// MB/s, and the renderer ran out of address space under that churn (the tab
+// died with "Aw, Snap!"). So during streaming the saves are throttled: the
+// first goes out at once, later ones coalesce into at most one per
+// PERSIST_STREAM_MS, and the record written is always the latest state.
+// Anything not streaming saves immediately, so every end-of-turn path (which
+// clears chat.streaming first) flushes in full.
+const PERSIST_STREAM_MS = 2000;
+const persistDue = new Map();   // chat -> {timer, last}
+
 function persist(chat) {
+  if (!chat) return;
+  let p = persistDue.get(chat);
+  if (chat.streaming) {
+    const now = Date.now();
+    if (!p) persistDue.set(chat, p = { timer: null, last: 0 });
+    if (p.timer) return;   // a save is already scheduled; it will read the latest state
+    const wait = p.last + PERSIST_STREAM_MS - now;
+    if (wait <= 0) { p.last = now; persistNow(chat); return; }
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      p.last = Date.now();
+      // a chat deleted meanwhile stays deleted
+      if (state.chats.includes(chat)) persistNow(chat);
+    }, wait);
+    return;
+  }
+  if (p) { clearTimeout(p.timer); persistDue.delete(chat); }
+  persistNow(chat);
+}
+
+// a refresh or tab close mid-answer: write the pending state now rather than
+// losing up to PERSIST_STREAM_MS of it
+addEventListener("pagehide", () => {
+  for (const [chat, p] of persistDue) {
+    if (p.timer) { clearTimeout(p.timer); p.timer = null; if (state.chats.includes(chat)) persistNow(chat); }
+  }
+});
+
+function persistNow(chat) {
   if (!db || !storeOK) return;
   try {
     // a chat given an Enclave session before its first message is not a
@@ -2769,6 +2839,9 @@ function persist(chat) {
 }
 
 function unpersist(id) {
+  for (const [c, p] of persistDue) {
+    if (c.id === id) { clearTimeout(p.timer); persistDue.delete(c); }
+  }
   if (!db) return;
   try { db.transaction("chats", "readwrite").objectStore("chats").delete(id); } catch (_) {}
 }
@@ -3200,6 +3273,12 @@ const callOfRow = new WeakMap();
 // ...and the same for the Thoughts in the text that led up to a call
 const leadOpen = new WeakSet();
 const callOfLead = new WeakMap();
+// A run of consecutive calls collapses into one group row. The open state
+// lives on the FIRST call of the run: the run is rebuilt at every token, but
+// a call object is stable across rebuilds, so the choice survives. The WeakSet
+// only ever holds a choice this person made - groups are COLLAPSED by default,
+// including while a call is in flight (the summary still says "running...").
+const groupOpen = new WeakSet();
 
 // What the model wrote before a call: its reasoning, and often a sentence on
 // what it is about to check. It stays on screen above the call it led to -
@@ -3322,7 +3401,11 @@ function fillCall(row, c) {
 // `loop`, while a reply streams: where the loop stands (step n of N and the
 // clock), read off the server's tool events. A finished reply carries it on
 // its meta line instead.
-function toolsBlock(calls, loop) {
+// `tail`: finished Thoughts blocks the answer opened with, right after the
+// last call (detached from the answer by the caller). They belong to the
+// same stretch of work, so they join the last work run instead of standing
+// below it as a separate row.
+function toolsBlock(calls, loop, tail) {
   if (!calls || !calls.length) return null;
   const wrap = node('<div class="toolcalls"></div>');
   // max_calls 0 is no fixed count: the step still shows, without an "of"
@@ -3333,46 +3416,189 @@ function toolsBlock(calls, loop) {
       + (loop.max_seconds ? " · " + humanSecs(loop.elapsed_s) + " of " + humanSecs(loop.max_seconds) : "");
     wrap.appendChild(head);
   }
+  // Runs of consecutive calls collapse into ONE row each. A call's lead-in
+  // text (what the model wrote before it) marks a boundary: a lead can't be
+  // hidden, so a call carrying one starts a new run on its own. Within a
+  // run the first call anchors the open state (groupOpen).
+  const runs = [];
   for (const c of calls) {
-    if (typeof c.before === "string" && c.before) {
+    const hasLead = typeof c.before === "string" && !!c.before;
+    const last = runs[runs.length - 1];
+    if (!last || hasLead) runs.push({ anchor: c, leadCall: hasLead ? c : null, calls: [c] });
+    else last.calls.push(c);
+  }
+  // Then the whole stretch is cut into WORK runs: Thoughts blocks and call
+  // rows/groups with no prose between them. Prose the model wrote before a
+  // call stays on screen and splits runs; each run of two or more blocks
+  // folds into one collapsed "Worked: ..." row (workGroup) holding the same
+  // blocks, unchanged. A run's open state is keyed by a stable per-call
+  // object (workKey), like the call groups' anchors.
+  const segs = [];
+  let cur = null;
+  const addWork = (el, key) => {
+    if (!cur) segs.push(cur = { work: [], key, calls: [], thoughts: 0 });
+    cur.work.push(el);
+    return cur;
+  };
+  const addThink = (d, key) => {
+    // consecutive Thoughts share one lead box, the way they rendered before
+    const last = cur && cur.work[cur.work.length - 1];
+    if (last && last.classList.contains("tlead")) last.appendChild(d);
+    else { const w = node('<div class="tlead"></div>'); w.appendChild(d); addWork(w, key); }
+    cur.thoughts++;
+  };
+  for (const r of runs) {
+    if (r.leadCall) {
       const lead = node('<div class="tlead"></div>');
-      lead.innerHTML = assistantHtml(c.before, false, true);
+      lead.innerHTML = assistantHtml(r.leadCall.before, false, true);
       for (const d of lead.querySelectorAll("details.think")) {
-        callOfLead.set(d, c);
-        if (leadOpen.has(c)) d.open = true;
+        callOfLead.set(d, r.leadCall);
+        if (leadOpen.has(r.leadCall)) d.open = true;
       }
-      wrap.appendChild(lead);
+      let prose = null;
+      for (const ch of [...lead.childNodes]) {
+        if (ch.nodeType === 3 && !ch.textContent.trim()) continue;
+        if (ch.nodeType === 1 && ch.matches("details.think")) {
+          addThink(ch, workKey(r.leadCall, "lead"));
+          prose = null;
+        } else {
+          cur = null;
+          if (!prose) { prose = node('<div class="tlead"></div>'); segs.push({ prose }); }
+          prose.appendChild(ch);
+        }
+      }
     }
-    const row = node('<details class="toolcall"><summary>' + ICONS.chev +
-      '<span class="tname"></span><span class="targs"></span><span class="tms"></span></summary>' +
-      '<div class="tbody"></div></details>');
-    callOfRow.set(row, c);
-    row.querySelector(".tname").textContent = c.name;
-    let args = "";
-    try { args = JSON.stringify(c.arguments || {}); } catch (_) { args = "{}"; }
-    if (c.name === "wait") {
-      // a wait reads as what it is - how long, and what for - not as JSON
-      const a = c.arguments || {};
-      row.querySelector(".targs").textContent = humanSecs(+a.seconds || 0) + (a.reason ? " · " + a.reason : "");
-    } else {
-      row.querySelector(".targs").textContent = args === "{}" ? "" : args;
-    }
-    if (c.ok === undefined) {
-      row.classList.add("run");
-      row.querySelector(".tms").textContent = "running…";
-    } else if (c.stopped) {
-      row.classList.add("err");
-      row.querySelector(".tms").textContent = "stopped";
-    } else {
-      if (!c.ok) row.classList.add("err");
-      row.querySelector(".tms").textContent =
-        (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
-    }
-    if (callOpen.has(c)) {
-      fillCall(row, c);
-      row.open = true;
-    }
-    wrap.appendChild(row);
+    const s = addWork(r.calls.length === 1 ? callBlock(r.calls[0]) : callGroup(r), workKey(r.anchor, "call"));
+    s.calls.push(...r.calls);
+  }
+  for (const d of tail || []) {
+    if (!cur) break;   // the calls ended in prose: the answer's Thoughts stay with the answer
+    d.classList.add("rthink");
+    addThink(d, null);
+  }
+  for (const s of segs) {
+    if (s.prose) wrap.appendChild(s.prose);
+    // a lone block (one Thoughts, one call, one call group) is already one
+    // row - wrapping it in another would only add a click
+    else if (s.thoughts + s.work.filter((w) => !w.classList.contains("tlead")).length < 2) wrap.appendChild(s.work[0]);
+    else workGroup(wrap, s);
+  }
+  return wrap;
+}
+
+// One stable key object per call and slot, for a work run's open state: the
+// calls are rebuilt into fresh nodes every token, but the call objects stay.
+const workKeys = new WeakMap();
+function workKey(c, slot) {
+  let k = workKeys.get(c);
+  if (!k) workKeys.set(c, k = {});
+  return k[slot] || (k[slot] = {});
+}
+
+// A run of Thoughts and calls as ONE collapsed row. It is a toolgroup, so the
+// existing toggle plumbing (groupAnchorOf/groupOpen/setGroupOpen, the
+// pointerup handling that survives per-token rebuilds) drives it as is.
+// Collapsed by default, streaming or not; while a call in it is in flight
+// the summary says so, and that call's row is shown under the collapsed
+// group so the live step stays visible. Once it returns, the row folds in.
+function workGroup(wrap, s) {
+  const g = node('<details class="toolgroup workgroup"><summary>' + ICONS.chev +
+    '<span class="tglbl"></span><span class="tms"></span></summary>' +
+    '<div class="trows"></div></details>');
+  let running = null, failed = 0, ms = 0;
+  for (const c of s.calls) {
+    if (c.ok === undefined) running = c;
+    else if (!c.ok || c.stopped) failed++;
+    ms += c.ms || 0;
+  }
+  const n = s.calls.length, t = s.thoughts;
+  const parts = [];
+  if (n) parts.push(n + " tool call" + (n === 1 ? "" : "s"));
+  if (t) parts.push(t + " thought" + (t === 1 ? "" : "s"));
+  if (failed) parts.push(failed + " failed");
+  g.querySelector(".tglbl").textContent = (running ? "Working: " : "Worked: ") + parts.join(", ");
+  // the time is the calls' own (thinking is not timed); tenths under a
+  // minute, the way a call row reads
+  g.querySelector(".tms").textContent = running ? running.name + " running…"
+    : ms < 50 ? "" : ms < 60000 ? Math.round(ms / 100) / 10 + "s" : humanSecs(ms / 1000);
+  if (failed) g.classList.add("err");
+  const rows = g.querySelector(".trows");
+  for (const el of s.work) rows.appendChild(el);
+  // fillGroup sees rows already filled and leaves them be
+  g.__run = { calls: s.calls };
+  // (a run always starts with a call or a call's lead Thoughts: the answer's
+  // own Thoughts only ever join a run already started, so s.key is set)
+  const key = s.key;
+  groupAnchorOf.set(g, key);
+  if (groupOpen.has(key)) g.open = true;
+  wrap.appendChild(g);
+  if (running && !g.open) {
+    const peek = callRow(running);
+    peek.classList.add("tpeek");
+    wrap.appendChild(peek);
+  }
+}
+
+// The finished Thoughts blocks an answer opens with (not a live one). Left in
+// place: toolsBlock moves the ones it takes, the rest stay with the answer.
+function leadingThinks(md) {
+  const out = [];
+  for (const el of md.children) {
+    if (el.matches("details.think:not(.live)")) out.push(el);
+    else break;
+  }
+  return out;
+}
+
+// A run of consecutive calls, one collapsed row: the count and the call
+// names in the summary, the individual rows inside. A single call renders
+// exactly as before - no point wrapping one row in another.
+function callGroup(r) {
+  const anchor = r.anchor;
+  const g = node('<details class="toolgroup"><summary>' + ICONS.chev +
+    '<span class="tglbl"></span><span class="tms"></span></summary>' +
+    '<div class="trows"></div></details>');
+  const names = [];
+  for (const c of r.calls) if (names[names.length - 1] !== c.name) names.push(c.name);
+  let label = r.calls.length + " calls";
+  if (names.length <= 3) label += ": " + names.join(", ");
+  else label += " (" + names.slice(0, 2).join(", ") + ", …)";
+  g.querySelector(".tglbl").textContent = label;
+  // while any call is in flight the group says so; otherwise the slowest
+  // call's time stands for the run
+  let running = false, failed = false, ms = 0;
+  for (const c of r.calls) {
+    if (c.ok === undefined) running = true;
+    else if (!c.ok || c.stopped) failed = true;
+    else ms += c.ms || 0;
+  }
+  if (failed) g.classList.add("err");
+  if (running) {
+    g.querySelector(".tms").textContent = "running…";
+  } else if (failed) {
+    g.querySelector(".tms").textContent = humanSecs(ms / 1000);
+  } else {
+    g.querySelector(".tms").textContent = humanSecs(ms / 1000);
+  }
+  // collapsed until this person opens it: a group says what it holds in its
+  // own summary (the count, the names, "running..."), so nothing in flight is
+  // hidden by the default - only the detail is
+  groupAnchorOf.set(g, anchor);
+  g.__run = r;
+  if (groupOpen.has(anchor)) g.open = true;
+  if (g.open) fillGroup(g, r);
+  return g;
+}
+
+// The run's individual rows, filled when the group opens (fillCall already
+// skips a body that was filled before, so re-opening costs nothing).
+function fillGroup(g, r) {
+  const rows = g.querySelector(".trows");
+  if (!rows || rows.firstChild) return;
+  for (const c of r.calls) {
+    const row = callRow(c);
+    if (callOpen.has(c)) { fillCall(row, c); row.open = true; }
+    rows.appendChild(row);
     // the picture the call showed the model, so the person sees what it saw.
     // Only an inline image URI is ever put in src: it came from the server,
     // but a src is not where anything else belongs.
@@ -3382,10 +3608,65 @@ function toolsBlock(calls, loop) {
       img.alt = "What " + c.name + " showed the model";
       img.loading = "lazy";
       img.src = c.picture;
-      wrap.appendChild(img);
+      rows.appendChild(img);
     }
   }
-  return wrap;
+}
+
+// One call's row, used both bare (a run of one) and inside a group.
+function callRow(c) {
+  const row = node('<details class="toolcall"><summary>' + ICONS.chev +
+    '<span class="tname"></span><span class="targs"></span><span class="tms"></span></summary>' +
+    '<div class="tbody"></div></details>');
+  callOfRow.set(row, c);
+  row.querySelector(".tname").textContent = c.name;
+  let args = "";
+  try { args = JSON.stringify(c.arguments || {}); } catch (_) { args = "{}"; }
+  if (c.name === "wait") {
+    // a wait reads as what it is - how long, and what for - not as JSON
+    const a = c.arguments || {};
+    row.querySelector(".targs").textContent = humanSecs(+a.seconds || 0) + (a.reason ? " · " + a.reason : "");
+  } else {
+    row.querySelector(".targs").textContent = args === "{}" ? "" : args;
+  }
+  if (c.ok === undefined) {
+    row.classList.add("run");
+    row.querySelector(".tms").textContent = "running…";
+  } else if (c.stopped) {
+    row.classList.add("err");
+    row.querySelector(".tms").textContent = "stopped";
+  } else {
+    if (!c.ok) row.classList.add("err");
+    row.querySelector(".tms").textContent =
+      (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
+  }
+  if (callOpen.has(c)) {
+    fillCall(row, c);
+    row.open = true;
+  }
+  return row;
+}
+
+// A single call is its own group, so the collapsed/expanded choice lives in
+// the same place for both shapes. It starts collapsed and stays so: the row
+// itself names the call, its arguments and its state.
+function callBlock(c) {
+  if (groupOpen.has(c)) {
+    const g = node('<details class="toolgroup"><summary>' + ICONS.chev +
+      '<span class="tglbl"></span><span class="tms"></span></summary>' +
+      '<div class="trows"></div></details>');
+    g.open = true;
+    g.querySelector(".tglbl").textContent = c.name;
+    g.querySelector(".tms").textContent = c.ok === undefined ? "running…"
+      : c.stopped ? "stopped" : (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
+    if (!c.ok || c.stopped) g.classList.add("err");
+    const r = { anchor: c, calls: [c] };
+    groupAnchorOf.set(g, c);
+    g.__run = r;
+    fillGroup(g, r);
+    return g;
+  }
+  return callRow(c);
 }
 
 // A finished reply keeps only its LAST picture: history lives in this
@@ -3569,11 +3850,24 @@ function imageBlock(img) {
   return fig;
 }
 
+// One piece of the meta line: missing pieces are skipped, never printed
+// as "undefined" (a done event need not carry every one).
+function metaBits(meta) {
+  const bits = [];
+  if (meta.target) bits.push(meta.target);
+  if (typeof meta.tokens === "number") bits.push(meta.tokens + " tokens");
+  if (typeof meta.tok_per_s === "number" && meta.tok_per_s > 0) bits.push(meta.tok_per_s.toFixed(1) + " tok/s");
+  return bits;
+}
+
 function metaLine(meta) {
   if (!meta) return null;
   const span = node('<span class="meta"></span>');
   if (meta.stopped) { span.textContent = "stopped"; return span; }
-  span.textContent = meta.target + " · " + meta.tokens + " tokens · " + meta.tok_per_s + " tok/s"
+  const bits = metaBits(meta);
+  // nothing to show (an empty done event): no line at all
+  if (!bits.length && !meta.vision && !meta.loop) return null;
+  span.textContent = bits.join(" · ")
     // a DELEGATED look is worth a word in the visible line: the answer above
     // rests on a second model's report, not on this model having seen anything
     + (meta.vision ? " · saw via " + (meta.vision.model || "vision service") : "")
@@ -3644,6 +3938,9 @@ function renderMessage(m, idx, isTail) {
   if (isTail) row.classList.add("tail");
   const md = row.querySelector(".md");
   md.innerHTML = assistantHtml(m.content, false);
+  // the answer's opening Thoughts follow straight on from the last call:
+  // they go into that work run (toolsBlock) rather than below it
+  const tail = m.tools && m.tools.length ? leadingThinks(md) : null;
   // the reply is settled, so a page it contains can be shown as a page
   hydrateHtml(md, false);
   // before the sources list is attached, so only the prose is walked
@@ -3652,7 +3949,7 @@ function renderMessage(m, idx, isTail) {
   const fig = imageBlock(m.image);
   if (fig) md.insertBefore(fig, md.firstChild);
   // the calls happened BEFORE the answer, so they read above it
-  const tls = toolsBlock(m.tools);
+  const tls = toolsBlock(m.tools, undefined, tail);
   if (tls) md.insertBefore(tls, md.firstChild);
   // ...and the subagents beside them, each with what it did and reported
   const ags = agentsBlock(m.agents, false);
@@ -3751,7 +4048,9 @@ function updateStreamDOM(chat) {
     // across the rebuild (think blocks only ever get appended, so index-match).
     // The reply's own blocks only: the text before each call keeps its
     // Thoughts' state by call (leadOpen), under .toolcalls
-    const open = [...body.querySelectorAll(":scope > details.think")].map((d) => d.open);
+    // (the reply's opening Thoughts may sit inside the last work run, marked
+    // .rthink - they come first in the reply, so document order still matches)
+    const open = [...body.querySelectorAll("details.think.rthink, :scope > details.think")].map((d) => d.open);
     body.innerHTML = assistantHtml(s.reply, true);
     [...body.querySelectorAll(":scope > details.think")].forEach((d, i) => { if (open[i]) d.open = true; });
     hydrateHtml(body, true);
@@ -3768,7 +4067,9 @@ function updateStreamDOM(chat) {
   // show it immediately rather than making the user wait for the sentence
   const fig = imageBlock(s.image);
   if (fig) body.insertBefore(fig, body.firstChild);
-  const tls = toolsBlock(s.tools, s.loop);
+  // finished Thoughts after the last call join its work run; a live one
+  // ("Thinking…") stays out in the open as the turn's progress
+  const tls = toolsBlock(s.tools, s.loop, s.reply && s.tools && s.tools.length ? leadingThinks(body) : null);
   if (tls) body.insertBefore(tls, body.firstChild);
   const ags = agentsBlock(s.agents, true, agOpen);
   if (ags) body.insertBefore(ags, tls ? tls.nextSibling : body.firstChild);
@@ -3794,30 +4095,50 @@ function updateStreamDOM(chat) {
 // across the rebuild (think blocks only ever get appended, and the sources
 // disclosure sits after them). pointercancel means the browser claimed the
 // gesture (touch scroll); a mouse drag is distance-filtered.
-const TOGGLES = "details.think, details.sources, details.agent";
-const TOGGLE_SUMMARIES = "details.think > summary, details.sources > summary, details.agent > summary";
+const TOGGLES = "details.think, details.sources, details.agent, details.toolgroup";
+const TOGGLE_SUMMARIES = "details.think > summary, details.sources > summary, details.agent > summary, details.toolgroup > summary";
 // A tool call's row is found again by its CALL rather than by index: a new
 // call can land between the press and the release, and a subagent's calls
 // sit among the parent's.
 const CALL_SUMMARY = "details.toolcall > summary";
-let pressedThink = -1, pressedCall = null, pressedX = 0, pressedY = 0;
+// A group's open state is remembered by its ANCHOR call, the same way a
+// call's row is remembered by the call - the run is rebuilt every token, but
+// the anchor call object is stable.
+const GROUP_SUMMARY = "details.toolgroup > summary";
+const groupAnchorOf = new WeakMap();
+let pressedThink = -1, pressedCall = null, pressedGroup = null, pressedX = 0, pressedY = 0;
 log.addEventListener("pointerdown", (e) => {
-  const s = e.button === 0 ? e.target.closest(TOGGLE_SUMMARIES) : null;
+  if (e.button !== 0) { pressedThink = -1; pressedCall = null; pressedGroup = null; return; }
+  // innermost first: a call row inside an open group toggles its row, not
+  // the group behind it
+  const gs = e.target.closest(GROUP_SUMMARY);
+  const cs = e.target.closest(CALL_SUMMARY);
+  pressedGroup = gs && !(cs && cs.parentElement.closest("details.toolgroup") === gs.parentElement)
+    ? groupAnchorOf.get(gs.parentElement) || null : null;
+  const s = e.target.closest(TOGGLE_SUMMARIES) && !pressedGroup ? e.target.closest(TOGGLE_SUMMARIES) : null;
   pressedThink = s ? [...log.querySelectorAll(TOGGLES)].indexOf(s.parentElement) : -1;
-  const cs = e.button === 0 ? e.target.closest(CALL_SUMMARY) : null;
   pressedCall = cs ? callOfRow.get(cs.parentElement) || null : null;
   pressedX = e.clientX; pressedY = e.clientY;
 });
-log.addEventListener("pointercancel", () => { pressedThink = -1; pressedCall = null; });
+log.addEventListener("pointercancel", () => { pressedThink = -1; pressedCall = null; pressedGroup = null; });
 log.addEventListener("pointerup", (e) => {
-  const i = pressedThink, c = pressedCall;
-  pressedThink = -1; pressedCall = null;
+  const i = pressedThink, c = pressedCall, g = pressedGroup;
+  pressedThink = -1; pressedCall = null; pressedGroup = null;
   if (Math.hypot(e.clientX - pressedX, e.clientY - pressedY) > 8) return;
+  if (g) { setGroupOpen(g, !groupOpen.has(g)); return; }
   if (c) { setCallOpen(c, !callOpen.has(c)); return; }
   if (i < 0) return;
   const d = log.querySelectorAll(TOGGLES)[i];
   if (d) d.open = !d.open;
 });
+function setGroupOpen(anchor, open) {
+  if (open) groupOpen.add(anchor); else groupOpen.delete(anchor);
+  for (const g of log.querySelectorAll("details.toolgroup")) {
+    if (groupAnchorOf.get(g) !== anchor) continue;
+    if (open) fillGroup(g, g.__run);
+    g.open = open;
+  }
+}
 function setCallOpen(c, open) {
   if (open) callOpen.add(c); else callOpen.delete(c);
   for (const row of log.querySelectorAll("details.toolcall")) {
@@ -3831,6 +4152,12 @@ function setCallOpen(c, open) {
 log.addEventListener("toggle", (e) => {
   const lc = callOfLead.get(e.target);
   if (lc) { if (e.target.open) leadOpen.add(lc); else leadOpen.delete(lc); return; }
+  const anchor = groupAnchorOf.get(e.target);
+  if (anchor) {
+    if (e.target.open) { groupOpen.add(anchor); fillGroup(e.target, e.target.__run); }
+    else groupOpen.delete(anchor);
+    return;
+  }
   const c = callOfRow.get(e.target);
   if (!c) return;
   if (e.target.open) { callOpen.add(c); fillCall(e.target, c); } else callOpen.delete(c);
@@ -3841,7 +4168,7 @@ log.addEventListener("toggle", (e) => {
 log.addEventListener("click", (e) => {
   // pointer toggles are handled on pointerup above - cancel the native summary
   // toggle so it can't double-fire; keyboard activation (detail 0) stays native
-  if (e.detail && e.target.closest(TOGGLE_SUMMARIES + ", " + CALL_SUMMARY)) { e.preventDefault(); return; }
+  if (e.detail && e.target.closest(TOGGLE_SUMMARIES + ", " + CALL_SUMMARY + ", " + GROUP_SUMMARY)) { e.preventDefault(); return; }
   const cc = e.target.closest("[data-copy-code]");
   if (cc) {
     const code = cc.closest(".code").querySelector("pre code");
@@ -4816,7 +5143,7 @@ async function run(chat) {
             toolCalls = toolCalls || [];
             const call = { name: d.tool.name, arguments: d.tool.arguments, before: leadIn(reply) };
             if (call.before && chat.id === state.currentId
-                && document.querySelector("#streambody > details.think[open]")) leadOpen.add(call);
+                && document.querySelector("#streambody > details.think[open], #streambody details.think.rthink[open]")) leadOpen.add(call);
             toolCalls.push(call);
             chat.streaming.tools = toolCalls;
             // where the loop stands: the step counter and the clock
@@ -6492,7 +6819,20 @@ function groupTitles(g) {
           "never call " + g.label.toLowerCase() + "; nothing goes to it"];
 }
 
+// The header shows the user-friendly label the menu shows - never the raw
+// file name - and follows state.model wherever it ends up: initial
+// selection, warmup fallback to a larger model, or a manual switch.
+function modelFriendly(name) {
+  if (!name) return "server default";
+  const m = state.models.find((x) => x.name === name);
+  return (m && m.label) || name;
+}
+function syncModelLabel() {
+  modelLabel.textContent = modelFriendly(state.model);
+}
+
 function renderModelMenu() {
+  syncModelLabel();   // one source of truth for the header label
   modelMenu.innerHTML = "";
   modelMenu.appendChild(node('<div class="menu-label">Model</div>'));
   const entries = state.models.length
@@ -6534,7 +6874,7 @@ function renderModelMenu() {
       const was = state.model;
       state.model = m.name || "";
       pref("llmchat-model", state.model);
-      modelLabel.textContent = m.label || m.name || "server default";
+      syncModelLabel();
       renderModelMenu();
       closeModelMenu();
       // switching to a text-only model with pictures waiting: say so now
@@ -6625,22 +6965,6 @@ function renderModelMenu() {
     }
     modelMenu.appendChild(gsg);
   }
-  const ms = mcpGroups();
-  if (ms.length) {
-    const on = ms.filter((g) => groupOn(g.name));
-    const mi = node('<button type="button" class="m-item" role="menuitem" aria-haspopup="dialog">' +
-      '<span class="m-txt"><span class="m-name">MCP servers</span><span class="m-sub"></span></span>' +
-      '<span class="m-go">' + ICONS.chev + "</span></button>");
-    mi.querySelector(".m-sub").textContent = !on.length ? "all off"
-      : on.length === ms.length ? (ms.length === 1 ? "on" : "all " + ms.length + " on")
-      : on.length + " of " + ms.length + " on: " + on.map((g) => g.label || g.name).join(", ");
-    mi.addEventListener("click", (e) => {
-      e.stopPropagation();
-      closeModelMenu();
-      openMcp();
-    });
-    modelMenu.appendChild(mi);
-  }
   if (state.tools && state.tools.enabled && toolGroups().length) {
     // THE LOOP, beside the tools because it is a way of using them: on, the
     // model is told to keep going until the goal's check passes and may wait
@@ -6679,6 +7003,22 @@ function renderModelMenu() {
       lsg.querySelector(".seg").appendChild(b);
     }
     modelMenu.appendChild(lsg);
+  }
+  const ms = mcpGroups();
+  if (ms.length) {
+    const on = ms.filter((g) => groupOn(g.name));
+    const mi = node('<button type="button" class="m-item" role="menuitem" aria-haspopup="dialog">' +
+      '<span class="m-txt"><span class="m-name">MCP servers</span><span class="m-sub"></span></span>' +
+      '<span class="m-go">' + ICONS.chev + "</span></button>");
+    mi.querySelector(".m-sub").textContent = !on.length ? "all off"
+      : on.length === ms.length ? (ms.length === 1 ? "on" : "all " + ms.length + " on")
+      : on.length + " of " + ms.length + " on: " + on.map((g) => g.label || g.name).join(", ");
+    mi.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeModelMenu();
+      openMcp();
+    });
+    modelMenu.appendChild(mi);
   }
 }
 
@@ -6800,7 +7140,7 @@ const modelsReady = (async () => {
   const def = models.find((m) => m.name === storedModel) ||
     models.find((m) => m.default) || models[0];
   state.model = def ? def.name : "";
-  modelLabel.textContent = def ? def.name : "server default";
+  syncModelLabel();
   // after state.model: the partial-offload half of the notice is per-model
   computeNotice();   // dialog is a no-op while the boot overlay is up; dismissBoot retries
   renderModelMenu();
@@ -7066,7 +7406,7 @@ async function warmLadder() {
   // untouched, so a larger redeploy restores the user's pick.
   if ((state.unfit[state.model] || state.hostPending[state.model]) && largestOk) {
     state.model = largestOk;
-    modelLabel.textContent = largestOk;
+    syncModelLabel();
     renderModelMenu();
   }
   // models the host hasn't loaded yet resolve by a deployment restart the
