@@ -6914,8 +6914,10 @@ function renderModelMenu() {
   modelMenu.appendChild(seg);
   // Shield off switch, only where the guest offers one (a local run started
   // with Shield: /.well-known/enclave-shield answers). On: the model's matrix
-  // products go to the graphics card under one-time masks. Off: everything is
-  // computed on the enclave's own CPUs and the card sees nothing - slower. The
+  // products go to the graphics card under one-time masks. Off: where the guest
+  // has a plain engine on the host ("off":"gpu") new turns run there, unmasked
+  // and fast, and the host can see them; otherwise everything is computed on
+  // the enclave's own CPUs and the card sees nothing - slower. The
   // setting is the guest's, not this browser's, so it is read back, not stored.
   if (state.shield) {
     const sseg = node('<div class="seg-row"><span>Shield</span><div class="seg"></div></div>');
@@ -6925,7 +6927,9 @@ function renderModelMenu() {
       if ((state.shield.on ? "on" : "off") === t) b.classList.add("on");
       b.title = t === "on"
         ? "masked GPU offload: the card works on one-time-masked data"
-        : "no offload: computed on the enclave's CPUs, the card sees nothing (slower)";
+        : state.shield.off === "gpu"
+          ? "plain GPU: fastest, but unmasked - the host machine can see this conversation"
+          : "no offload: computed on the enclave's CPUs, the card sees nothing (slower)";
       b.addEventListener("click", async (e) => {
         e.stopPropagation();
         if ((state.shield.on ? "on" : "off") === t) return;
@@ -6938,7 +6942,9 @@ function renderModelMenu() {
             x.classList.toggle("on", x.textContent === (state.shield.on ? "on" : "off")));
           pill("ok", ICONS.check, state.shield.on
             ? " Shield on - masked GPU offload"
-            : " Shield off - computing on the enclave's CPUs", 5000);
+            : state.shield.off === "gpu"
+              ? " Shield off - plain GPU, the host can see this conversation"
+              : " Shield off - computing on the enclave's CPUs", 5000);
         } catch (err) {
           pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000);
         }

@@ -2744,6 +2744,19 @@ fn function_tag_call(t: &str) -> Option<ToolCall> {
     let Some(name) = tag_name(name) else {
         return None;
     };
+    // The family's NATIVE form carries the arguments as tags, not as an object:
+    //   <function=machine_run>
+    //   <parameter=command>
+    //   uname -r
+    //   </parameter>
+    //   </function>
+    // Qwen4-35B writes exactly this on a plain (unmasked) engine, whatever the
+    // prompt showed it (2026-12-17: every call arrived with its name and NO
+    // arguments, and the tool answered `"command" is required`). Read the tags
+    // first; an object after the tag is the older welded shapes below.
+    if let Some(args) = parameter_tag_args(after) {
+        return Some(ToolCall { name: name.to_string(), args });
+    }
     let args = after
         .find('{')
         .map(|i| &after[i..])
@@ -2751,6 +2764,36 @@ fn function_tag_call(t: &str) -> Option<ToolCall> {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     Some(ToolCall { name: name.to_string(), args })
+}
+
+/// `<parameter=key>value</parameter>` pairs, as an arguments object; None when
+/// there is not one complete pair. The value is the text between the tags with
+/// the one newline the form puts on each side removed. It stays a string unless
+/// it is unmistakably a number, an object or an array (a count, a list): a
+/// command that happens to read `true` or `null` must stay the command.
+fn parameter_tag_args(after: &str) -> Option<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    let mut rest = after;
+    while let Some(i) = rest.find("<parameter=") {
+        let tail = &rest[i + "<parameter".len()..];   // tag_name wants the `=` as its introducer
+        let (key, body) = tail.split_once('>')?;
+        let key = tag_name(key)?;
+        // the last value may be cut off by the stop string or the budget
+        let (value, next) = match body.find("</parameter>") {
+            Some(e) => (&body[..e], &body[e + "</parameter>".len()..]),
+            None => (body.split("</function>").next().unwrap_or(body), ""),
+        };
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let t = value.trim();
+        let typed = match serde_json::from_str::<serde_json::Value>(t) {
+            Ok(v) if v.is_number() || v.is_object() || v.is_array() => v,
+            _ => serde_json::Value::String(value.to_string()),
+        };
+        obj.insert(key.to_string(), typed);
+        rest = next;
+    }
+    (!obj.is_empty()).then_some(serde_json::Value::Object(obj))
 }
 
 /// Close a JSON object the token budget cut off, or None when nothing is open.
@@ -6690,4 +6733,18 @@ mod chat_session_tests {
         let b = Budget::calls(8);
         assert_eq!(system_block(&reg.tools, &b), system_block(&without.tools, &b));
     }
+    #[test]
+    fn native_parameter_tags_carry_the_arguments() {
+        let c = parse_calls("<tool_call>\n<function=machine_run>\n<parameter=command>\ncat /tmp/x.txt\n</parameter>\n<parameter=timeout_s>\n30\n</parameter>\n</function>\n</tool_call>");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "machine_run");
+        assert_eq!(c[0].args, serde_json::json!({ "command": "cat /tmp/x.txt", "timeout_s": 30 }));
+        // a command that reads like a JSON literal stays the command, and a cut-off last value is kept
+        let c = parse_calls("<tool_call>\n<function=machine_run>\n<parameter=command>\ntrue");
+        assert_eq!(c[0].args, serde_json::json!({ "command": "true" }));
+        // the welded object shape still reads as before
+        let c = parse_calls("<tool_call><function=read>, \"arguments\": {\"filePath\": \"a\"}}</tool_call>");
+        assert_eq!(c[0].name, "read");
+    }
+
 }
