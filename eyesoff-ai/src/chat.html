@@ -6912,6 +6912,41 @@ function renderModelMenu() {
     seg.querySelector(".seg").appendChild(b);
   }
   modelMenu.appendChild(seg);
+  // Shield off switch, only where the guest offers one (a local run started
+  // with Shield: /.well-known/enclave-shield answers). On: the model's matrix
+  // products go to the graphics card under one-time masks. Off: everything is
+  // computed on the enclave's own CPUs and the card sees nothing - slower. The
+  // setting is the guest's, not this browser's, so it is read back, not stored.
+  if (state.shield) {
+    const sseg = node('<div class="seg-row"><span>Shield</span><div class="seg"></div></div>');
+    for (const t of ["on", "off"]) {
+      const b = node("<button type='button'></button>");
+      b.textContent = t;
+      if ((state.shield.on ? "on" : "off") === t) b.classList.add("on");
+      b.title = t === "on"
+        ? "masked GPU offload: the card works on one-time-masked data"
+        : "no offload: computed on the enclave's CPUs, the card sees nothing (slower)";
+      b.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if ((state.shield.on ? "on" : "off") === t) return;
+        try {
+          const res = await fetch("/.well-known/enclave-shield", { method: "POST",
+            headers: { "content-type": "application/json" }, body: JSON.stringify({ on: t === "on" }) });
+          if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
+          state.shield = await res.json();
+          sseg.querySelectorAll("button").forEach((x) =>
+            x.classList.toggle("on", x.textContent === (state.shield.on ? "on" : "off")));
+          pill("ok", ICONS.check, state.shield.on
+            ? " Shield on - masked GPU offload"
+            : " Shield off - computing on the enclave's CPUs", 5000);
+        } catch (err) {
+          pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000);
+        }
+      });
+      sseg.querySelector(".seg").appendChild(b);
+    }
+    modelMenu.appendChild(sseg);
+  }
   // thinking switch, shown only when the selected model reasons in <think>
   // blocks: off sends enable_thinking=false and the server pre-fills an
   // empty think block, so the model answers directly
@@ -7106,6 +7141,12 @@ const modelsReady = (async () => {
   // should come back the moment GPU capacity does.
   state.gpu = info.gpu === true ? true : info.gpu === false ? false : null;
   state.search = info.search || { enabled: false };
+  // the Shield off switch, where this guest has one (see the model menu)
+  try {
+    const sr = await fetch("/.well-known/enclave-shield");
+    const sj = sr.ok ? await sr.json() : null;
+    state.shield = sj && sj.available === true ? sj : null;
+  } catch (_) { state.shield = null; }
   // the deployment may start the search switch on; a stored choice still wins,
   // being the more recent statement of what this person wants
   if (state.search.default_on === true && storedWeb !== "off") state.webMode = "auto";
