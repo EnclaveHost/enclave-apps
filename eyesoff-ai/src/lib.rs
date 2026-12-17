@@ -714,6 +714,10 @@ fn over_budget(entries: &[ModelEntry]) -> std::collections::HashMap<String, Stri
     let mut claimed = 0u64;
     for e in asc {
         let (kv, ws) = serve_cost(&e.cfg);
+        // what this model puts ON THE BUDGET: against card memory, not the
+        // part of the file the engine keeps in host memory (config host_bytes)
+        let weights = if is_vram { e.bytes.saturating_sub(e.cfg.host_bytes.unwrap_or(0)) } else { e.bytes };
+        let e = &ModelEntry { volume: e.volume.clone(), bytes: weights, cfg: e.cfg.clone() };
         let fits = claimed + e.bytes + kv + ws <= budget;
         if fits {
             // weights stay resident once preloaded; on a pooled host the KV
@@ -15778,6 +15782,21 @@ mod tests_serve_budget {
         assert!(!msg.contains("GPU memory"), "do not blame the card for node RAM: {msg}");
         assert!(msg.contains("already resident"),
                 "a bigger share cannot buy node RAM, so do not suggest it: {msg}");
+
+        // HOST-SIDE TENSORS: a 33 GB file whose 11 GB table never goes to the
+        // card fits a 31 GB card, and does not without the declaration
+        clear();
+        std::env::set_var("ENCLAVE_VRAM_BYTES", (31 * GB).to_string());
+        assert!(over_budget(&[entry(33 * GB)]).contains_key("qwen3.8-27b-mtp-gguf"));
+        let mut e = entry(33 * GB);
+        e.cfg.host_bytes = Some(11 * GB);
+        assert!(over_budget(&[e]).is_empty(), "22 GB of card weights fit 31 GB of card");
+        // ...and against NODE RAM the whole file still counts
+        std::env::set_var("ENCLAVE_NN_SERVE_BYTES", (30 * GB).to_string());
+        std::env::set_var("ENCLAVE_NN_SERVE_KIND", "RAM");
+        let mut e = entry(33 * GB);
+        e.cfg.host_bytes = Some(11 * GB);
+        assert!(over_budget(&[e]).contains_key("qwen3.8-27b-mtp-gguf"), "host memory is exactly where the table lives");
         clear();
     }
 }

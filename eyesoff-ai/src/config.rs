@@ -36,6 +36,14 @@ pub struct AppConfig {
     /// the classic all-attention transformer.
     #[serde(default)]
     pub kv_layers: Option<u32>,
+    /// Bytes of this model's file the engine keeps in HOST memory even with
+    /// every layer on the card - tensors read on the host per token, never
+    /// uploaded. Qwen4-35B-A3B: its per-layer embedding table, 10.7 GiB of a
+    /// 32.8 GiB file, so the card holds 22 GiB and a 32 GiB card serves it. The
+    /// fit check takes them off the weights when the budget is card memory;
+    /// against node RAM the whole file counts, as before. Absent = none.
+    #[serde(default)]
+    pub host_bytes: Option<u64>,
     pub vocab: usize,
     pub eos: Vec<u32>,
     /// chat template: "chatml" | "llama3" | "gemma" | "phi3" | "raw"
