@@ -855,6 +855,38 @@
   .att-pill.tee { color: var(--jade); border-color: color-mix(in srgb, var(--jade) 45%, transparent); background: color-mix(in srgb, var(--jade) 8%, transparent); }
   .att-pill.shield { color: var(--iris); border-color: color-mix(in srgb, var(--iris) 40%, transparent); background: color-mix(in srgb, var(--iris) 7%, transparent); }
   .att-pill.exposed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+  /* the compact view of a locally run guest: two panels, GPU first with its Shield switch, no scrolling */
+  #attOverlay .api-card.local { max-width: 640px; padding: 16px 18px; }
+  /* the title and its X stay put while the card scrolls (a short window, an opened "how this was checked") */
+  #attOverlay .api-head { position: sticky; top: -20px; z-index: 3; background: var(--bg-menu);
+    margin: -20px -22px 10px; padding: 20px 22px 8px; border-radius: 16px 16px 0 0; }
+  #attOverlay .api-card.local .api-head { top: -16px; margin: -16px -18px 8px; padding: 16px 18px 8px; }
+  #attOverlay .api-card.local #attIntro, #attOverlay .api-card.local #attShield { display: none; }
+  #attOverlay .api-card.local .att-body { margin: 8px 0 6px; }
+  .att-panel { border-left: 3px solid; border-radius: 6px; padding: 9px 12px 8px; margin-bottom: 9px; }
+  .att-panel.tee { border-color: var(--jade); background: color-mix(in srgb, var(--jade) 7%, transparent); }
+  .att-panel.shield { border-color: var(--iris); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-panel.exposed { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, transparent); }
+  .att-panel-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+  .att-panel-head .att-pill { margin-right: 0; }
+  .att-panel-head .name { font-size: 13px; font-weight: 600; color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .att-panel-head .seg { margin-left: 0; }
+  .att-panel .say { font-size: 12.5px; color: var(--text-2); margin: 4px 0 6px; line-height: 1.45; }
+  .att-callout { display: flex; align-items: center; gap: 10px; font-size: 12.5px; line-height: 1.4; color: var(--text);
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); background: color-mix(in srgb, var(--danger) 9%, transparent);
+    border-radius: 8px; padding: 7px 10px; margin: 2px 0 7px; }
+  .att-callout button { flex: none; font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 7px;
+    background: var(--iris); color: #10142b; }
+  .att-kv { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 3px 10px; font-size: 12px; align-items: baseline; }
+  .att-kv dt { color: var(--text-3); white-space: nowrap; }
+  .att-kv dd { color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att-kv dd.mono { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: copy; }
+  .att-kv dd.wide { grid-column: 2 / -1; }
+  .att-kv .att-chips { gap: 4px; flex-wrap: nowrap; }
+  .att-kv .att-chip { padding: 1px 7px; font-size: 11px; }
+  .att-panel details { margin-top: 5px; }
+  .att-panel summary { font-size: 12px; }
+  .att-panel details p, .att-panel details li { font-size: 11.5px; color: var(--text-3); line-height: 1.45; }
   .att-reasons { margin: 6px 0 0 18px; padding: 0; font-size: 12px; color: var(--text-2); }
   .att-reasons li { margin: 2px 0; }
   .api-card {
@@ -1493,7 +1525,7 @@
         <span class="att-shield-hint" id="attShieldHint"></span>
         <div class="seg"><button type="button" data-on="1">on</button><button type="button" data-on="0">off</button></div>
       </div>
-      <p>This app runs inside a measured confidential VM. The hardware signs a report over its own launch
+      <p id="attIntro">This app runs inside a measured confidential VM. The hardware signs a report over its own launch
       measurement and over the TLS key that terminates <em>inside</em> the enclave. Those are the numbers
       below, straight out of the quote.</p>
       <div class="att-body" id="attBody"></div>
@@ -5857,84 +5889,116 @@ function renderLocalAtt(L) {
   const { verdict, doc, snp, web } = L;
   const on = shieldTone() === "shield";
   const passed = web && (web.status === "verified" || web.status === "limited") && L.keyPinned;
-  if (!on) attStatusLine("warn", "Shield is off: the enclave below is verified, but your turns are computed unmasked on the host's GPU, outside it");
-  else if (passed) attStatusLine("ok", "Verified in this browser: AMD signed this fresh report, chained to AMD's pinned root, for the app and measurement this machine built");
-  else attStatusLine("warn", "The report could not be fully verified in this browser: " + (L.webError || (web && web.reasons && web.reasons[web.reasons.length - 1]) || "unknown"));
+  $("attOverlay").querySelector(".api-card").classList.add("local");
+  const masked = (verdict.gpu || {}).masked, plain = (verdict.gpu || {}).plain;
+  const g = on ? masked : plain;
+  const ga = L.gpuAtt, gv = ga && ga.verdict, tee = !!(gv && gv.status === "verified");
+  const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "the GPU";
+  if (!passed) attStatusLine("warn", "The enclave's report did not fully verify in this browser: " + (L.webError || (web && web.reasons && web.reasons.at(-1)) || "unknown"));
+  else if (!on) attStatusLine("warn", "Shield is off: the CPU enclave is verified, but your turns are computed unmasked on the host's GPU");
+  else attStatusLine("ok", tee ? "Verified: the CPU enclave and the GPU both attested" : "Verified: the CPU enclave attested, and Shield masks everything the GPU sees");
+
   const body = $("attBody");
   body.innerHTML = "";
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const short = (h) => !h ? null : h.length > 28 ? h.slice(0, 14) + "…" + h.slice(-8) : h;
+  // key/value pairs, two to a row; a hash shows shortened, whole on hover, and copies on click
+  const kv = (pairs) => {
+    const dl = el("dl", "att-kv");
+    for (const [k, v, how] of pairs) {
+      if (v == null || v === "") continue;
+      dl.appendChild(el("dt", null, k));
+      const dd = el("dd", how === "mono" || how === "mono wide" ? how : how || null);
+      if (v instanceof Node) dd.appendChild(v);
+      else if (how && how.startsWith("mono")) { dd.textContent = short(v); dd.title = v + "  (click to copy)"; dd.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(v)); }
+      else { dd.textContent = v; dd.title = v; }
+      dl.appendChild(dd);
+    }
+    return dl;
+  };
+  const panel = (tone, pillText, pillTitle, name, extra) => {
+    const p = el("div", "att-panel " + tone);
+    const h = el("div", "att-panel-head");
+    const pill = el("span", "att-pill " + tone, pillText); pill.title = pillTitle;
+    h.append(pill, el("span", "name", name));
+    if (extra) h.appendChild(extra);
+    p.appendChild(h);
+    return p;
+  };
+  const how = (summary, items) => {
+    const d = el("details"); d.appendChild(el("summary", null, summary));
+    for (const t of items) d.appendChild(typeof t === "string" ? el("p", null, t) : t);
+    return d;
+  };
+  const list = (lines) => { const ul = el("ul", "att-reasons"); for (const t of lines) ul.appendChild(el("li", null, t)); return ul; };
 
-  // --- CPU
+  // --- the GPU, with the switch that decides which card serves your turns and whether it sees them masked
+  const seg = el("div", "seg");
+  for (const t of ["on", "off"]) {
+    const b = el("button", (on ? "on" : "off") === t ? "on" : "", t); b.type = "button";
+    b.title = t === "on" ? "Shield on: the GPU only sees one-time-masked numbers" : "Shield off: plain GPU inference, the host can see the conversation";
+    b.addEventListener("click", () => flipShield(t === "on", seg));
+    seg.appendChild(b);
+  }
+  const sh = el("span", "att-shield-hint", "Shield"); sh.style.fontSize = "12px"; sh.style.color = "var(--text-3)";
+  const ctl = el("span"); ctl.style.display = "flex"; ctl.style.alignItems = "center"; ctl.style.gap = "7px"; ctl.append(sh, seg);
+  const gtone = tee ? "tee" : on ? "shield" : "exposed";
+  const gp = panel(gtone, tee ? "tee gpu" : on ? "gpu" : "unmasked gpu",
+    tee ? "NVIDIA confidential computing: the card's own attestation report verified"
+      : on ? "Enclave Shield: masked GPU offload. The GPU remains outside the confidential boundary."
+      : "Shield off: this card computes on your conversation unmasked, outside the confidential boundary.",
+    "GPU · " + cardName(g), ctl);
+  gp.id = "attGpuSec";
+  gp.appendChild(el("p", "say", tee
+    ? (on ? "The card attested itself to the CLI, and Shield masks everything it computes on." : "The card attested itself to the CLI, but Shield is off: it computes on your conversation in the clear.")
+    : on ? "Shield is on: the card only ever sees one-time-masked numbers, never your conversation. It has no hardware report of its own; the masking is done inside the CPU enclave below."
+    : "Shield is off: your turns go unmasked to the host's inference engine, and the host machine and this card can see the conversation."));
+  if (!on) {
+    const c = el("div", "att-callout");
+    c.appendChild(el("span", null, "Turn Shield on to secure the GPU: your turns then go to " + cardName(masked) +
+      " under one-time masks, computed and unmasked inside the attested enclave. Slower, but the card never sees your conversation."));
+    const b = el("button", null, "Turn Shield on"); b.type = "button";
+    b.addEventListener("click", () => flipShield(true, seg));
+    c.appendChild(b);
+    gp.appendChild(c);
+  }
+  const cc = ga ? (ga.cc ? "on, " + (ga.state && ga.state.environment === 2 ? "production" : "not production") + (ga.state && ga.state.devtools ? ", devtools" : "") : "off") : "not read";
+  gp.appendChild(kv([
+    ["card", g && g.uuid, "mono"], ["driver", (gv && gv.claims && gv.claims.driverVersion) || (g && g.driver)],
+    ["CC mode", cc], ["memory", g && g.memoryMiB ? Math.round(g.memoryMiB / 1024) + " GB" + (on && g.vramGb ? " (" + g.vramGb + " for this app)" : "") : null],
+    ...(gv ? [["verdict", attChips([[gv.status, tee ? "ok" : "bad"]])], ["VBIOS", gv.claims && gv.claims.vbiosVersion]] : []),
+  ]));
+  gp.appendChild(how("how this was checked", tee
+    ? ["The enclave CLI read this card's SPDM measurement report over this page's nonce, and checked: its certificate chain to NVIDIA's Device Identity CA, the report's signature, NVIDIA's reference measurements for its driver and VBIOS (signed under NVIDIA's CoRIM root, both roots pinned in the CLI), and every measurement against them. Not checked: " + (gv.omissions || []).join("; ") + ".", list(gv.reasons || [])]
+    : ["CC mode " + cc + (ga && ga.reason ? " (" + ga.reason + ")" : "") + ": this card has no confidential-computing report to check, so the GPU's protection is the Shield masking, done by code inside the CPU-attested enclave. The card's name, UUID and driver are the host's own statement (nvidia-smi), not hardware evidence. A card in NVIDIA CC mode is verified by the enclave CLI and shown here as TEE GPU."]));
+  body.appendChild(gp);
+
+  // --- the CPU: a hardware TEE whatever Shield does
   const p = snp && snp.policy;
-  const cpu = attSection("CPU · AMD SEV-SNP", web ? "verified in this browser: " + web.status : "verified by the enclave CLI", [
-    ["state", on ? "Shield on: your turns are computed inside this VM and its masked offload" : "Shield off: this VM is verified, but your turns are computed outside it", "plain"],
-    ["browser check", web ? attChips([[web.status, passed ? "ok" : "bad"]]) : (L.webError ? "not run: " + L.webError : null)],
-    ["measurement", snp && snp.measurement],
-    ["app id", doc.appSha256],
-    ["chip", verdict.product ? "AMD EPYC (" + verdict.product + ")" : null, "plain"],
-    ["policy", p ? attChips([[p.debug ? "debug enabled" : "debug disabled", p.debug ? "bad" : "ok"],
-      [p.migrateMa ? "migration agent allowed" : "no migration agent", p.migrateMa ? "bad" : "ok"]]) : null],
-    ["TCB", snp ? tcbStr(snp.currentTcb) : null, "plain"],
-    ["runtime", doc.runtime ? [doc.runtime.name, doc.runtime.version, doc.runtime.execution, "W^X " + doc.runtime.wx].join(" · ") : null, "plain"],
-    ["pinned key", "sha256:" + verdict.spkiSha256 + (L.keyPinned === false ? " (NOT the report's key)" : "")],
-  ]);
-  // the CPU is a hardware TEE whatever Shield does: jade on a passing report, red if the report did not verify
-  cpu.classList.add("att-tone", passed ? "tee" : "exposed"); cpu.id = "attCpuSec";
-  attPill(cpu, passed ? "tee" : "exposed", passed ? "tee cpu" : "unverified cpu",
-    passed ? "AMD SEV-SNP confidential VM: this browser verified a fresh hardware report" : "the hardware report did not verify in this browser");
-  if (web && web.reasons) {
-    const det = document.createElement("details");
-    det.innerHTML = "<summary>every check the browser ran</summary>";
-    const ul = document.createElement("ul"); ul.className = "att-reasons";
-    for (const r of web.reasons) { const li = document.createElement("li"); li.textContent = r; ul.appendChild(li); }
-    det.appendChild(ul); cpu.appendChild(det);
-  }
-  cpu.appendChild(attNote("The report was fetched by this browser with its own nonce. The enclave CLI on this machine carries AMD's " +
-    "certificate chains (each root pinned by its SHA-256) and handed over this chip's VCEK" + (verdict.collateral && verdict.collateral.crl ? " and AMD's revocation list" : "") +
-    "; the signature chain, the report's signature, the binding to this nonce and key, the app and the measurement were checked here. " +
-    "The expected measurement is the one this machine computed when enclave run built the guest image."));
-  body.appendChild(cpu);
+  const cp = panel(passed ? "tee" : "exposed", passed ? "tee cpu" : "unverified cpu",
+    passed ? "AMD SEV-SNP confidential VM: this browser verified a fresh hardware report" : "the hardware report did not verify in this browser",
+    "CPU · AMD SEV-SNP" + (verdict.product ? " · EPYC (" + verdict.product + ")" : ""),
+    web ? attChips([[web.status + " in this browser", passed ? "ok" : "bad"]]) : null);
+  cp.id = "attCpuSec";
+  cp.appendChild(el("p", "say", on ? "Your turns are computed inside this VM, which drives the masked GPU offload above."
+    : "This VM is verified, but with Shield off your turns are computed outside it, on the host's GPU."));
+  cp.appendChild(kv([
+    ["measurement", snp && snp.measurement, "mono"], ["app id", doc.appSha256, "mono"],
+    ["policy", p ? attChips([[p.debug ? "debug on" : "no debug", p.debug ? "bad" : "ok"], [p.migrateMa ? "migration agent" : "no migration", p.migrateMa ? "bad" : "ok"]]) : null],
+    ["TCB", snp ? `bl ${snp.currentTcb.boot} · tee ${snp.currentTcb.tee} · snp ${snp.currentTcb.snp} · µc ${snp.currentTcb.ucode}` : null],
+    ["runtime", doc.runtime ? [doc.runtime.name, doc.runtime.version, "W^X " + doc.runtime.wx].join(" ") : null], ["pinned key", verdict.spkiSha256, "mono"],
+  ]));
+  cp.appendChild(how("how this was checked", ["This browser fetched a fresh report with its own nonce and verified it with Enclave's web verifier: the AMD chain from this chip's VCEK to AMD's root (the chains ship in the enclave CLI, each root pinned by SHA-256), AMD's revocation list, the report's signature, the guest policy, the binding to this nonce, key and runtime, and the app and measurement this machine built with enclave run. The CLI's proxy checked the same before serving this page.", ...(web && web.reasons ? [list(web.reasons)] : [])]));
+  body.appendChild(cp);
 
-  // --- GPU: jade only when the card itself attested (NVIDIA CC mode, verified); otherwise iris while Shield masks what it
-  // sees, red while it computes on plaintext
-  const g = (verdict.gpu || {})[on ? "masked" : "plain"];
-  const ga = L.gpuAtt, gv = ga && ga.verdict, tee = !!(gv && gv.status === "verified");
-  const ccRow = ga ? (ga.cc ? "on" + (ga.state ? " · " + (ga.state.environment === 2 ? "production" : "not production") +
-      (ga.state.devtools ? " · devtools" : "") : "") : "off: " + (ga.reason || "no report")) : "not read";
-  const gsec = attSection("GPU · " + (g && g.name ? "NVIDIA " + g.name.replace(/^NVIDIA\s+/, "") : "card"),
-    tee ? "NVIDIA confidential computing, verified by the enclave CLI" : on ? "Enclave Shield: masked offload" : "plain inference on the host", [
-    ["state", tee ? (on ? "attested: the card's own report verified, and Shield masks what it computes on"
-                        : "attested: the card's own report verified; Shield is off, so it computes on your conversation in the clear")
-               : on ? "masked: the card computes on one-time-masked values and never holds your plaintext"
-                    : "UNMASKED: the host machine and this card can see the conversation", "plain"],
-    ["CC mode", ccRow, "plain"],
-    ["verdict", gv ? attChips([[gv.status, tee ? "ok" : "bad"], ...(gv.omissions || []).map((o) => ["not checked: " + o, ""])]) : null],
-    ["card", g ? [g.uuid, g.pciBus && "PCI " + g.pciBus].filter(Boolean).join(" · ") : null],
-    ["driver", (gv && gv.claims && gv.claims.driverVersion) || (g && g.driver), "plain"],
-    ["VBIOS", gv && gv.claims && gv.claims.vbiosVersion, "plain"],
-    ["memory", g && g.memoryMiB ? Math.round(g.memoryMiB / 1024) + " GB" + (on && g.vramGb ? ", " + g.vramGb + " GB for this app" : "") : null, "plain"],
-    ["hardware report", tee ? null : "none: this card is not in confidential-computing mode, so there is no GPU quote to check", "plain"],
-  ], attNote(tee
-    ? "The enclave CLI read this card's SPDM measurement report over this page's nonce and checked it: the attestation chain to NVIDIA's Device Identity CA and the reference measurements' signatures to NVIDIA's CoRIM root (both pinned in the CLI), the report's signature, and every measurement against NVIDIA's published values for its driver and VBIOS."
-    : on
-    ? "What protects your data on this card is the masking, not the card: the one-time pads are drawn and removed by code inside the CPU-attested VM above, and the card only ever sees masked numbers. The card's identity here is the host's own statement (its driver), not a hardware report."
-    : "With Shield off there is nothing to attest on the GPU side: your turns are sent unmasked to the host's inference engine. Turn Shield on in the model menu to keep them inside the attested VM and its masked offload."));
-  gsec.classList.add("att-tone", tee ? "tee" : on ? "shield" : "exposed"); gsec.id = "attGpuSec";
-  attPill(gsec, tee ? "tee" : on ? "shield" : "exposed", tee ? "tee gpu" : on ? "gpu" : "unmasked gpu", tee
-    ? "NVIDIA confidential computing: the card's own attestation report verified"
-    : on ? "Enclave Shield: masked GPU offload protects activations. The GPU remains outside the confidential boundary."
-    : "Shield off: this card computes on your conversation unmasked, outside the confidential boundary.");
-  if (gv && gv.reasons && gv.reasons.length) {
-    const det = document.createElement("details");
-    det.innerHTML = "<summary>every check the CLI ran on the GPU</summary>";
-    const ul = document.createElement("ul"); ul.className = "att-reasons";
-    for (const t of gv.reasons) { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); }
-    det.appendChild(ul); gsec.appendChild(det);
-  }
-  body.appendChild(gsec);
-
-  const fine = $("attFine");
-  fine.textContent = "Started locally with enclave run: there is no platform deployment or public ledger entry. The enclave CLI's " +
-    "proxy on this machine also verified this guest before serving this page (" + new Date(verdict.attestedAt).toLocaleTimeString() + ").";
+  $("attFine").textContent = "Run locally with enclave run: no platform deployment or public ledger entry. Checked " + new Date().toLocaleTimeString() + ".";
+}
+// a Shield flip from inside the popup: change it, then show both attestations again (the card serving turns changes)
+async function flipShield(on, seg) {
+  if (!state.shield || !!state.shield.on === on) return;
+  const all = $("attBody").querySelectorAll("button"); all.forEach((x) => { x.disabled = true; });
+  try { await setShield(on); attLoaded = null; await openAtt(); }
+  catch (err) { pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000); all.forEach((x) => { x.disabled = false; }); }
 }
 // One way to change Shield, for the model menu and the popup alike: ask the guest, keep the choice in this browser
 async function setShield(on) {
