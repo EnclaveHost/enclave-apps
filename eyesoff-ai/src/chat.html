@@ -5691,6 +5691,52 @@ function attStatusLine(cls, text) {
   status.querySelector("span").textContent = text;
 }
 
+// A guest started with `enclave run` on this machine has no platform record to
+// ask, but its front signs a fresh report on request and the local proxy that
+// serves this page checked one before it served anything. So: ask the proxy for
+// its verdict, fetch a report of our own with a nonce of our own, and check in
+// here what the bytes allow without AMD's certificates - the nonce and app the
+// report data binds, and that its key is the one the proxy pinned.
+async function sha256(...parts) {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+}
+async function loadLocalAtt() {
+  const vr = await fetch("/.well-known/enclave-connect", { cache: "no-store" });
+  const verdict = vr.ok ? await vr.json().catch(() => null) : null;
+  if (!verdict || !verdict.ok) return null;
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const doc = await (await fetch("/.well-known/enclave-attestation?nonce=" + hexOf(nonce), { cache: "no-store" })).json();
+  const snp = parseSnp(b64Bytes(doc.report || ""));
+  const checks = [];
+  const enc = new TextEncoder();
+  checks.push(["the report answers this browser's own nonce", doc.nonce === hexOf(nonce)]);
+  if (snp) {
+    checks.push(["report data 32:64 names the app (" + String(doc.appSha256 || "").slice(0, 12) + "…)",
+      snp.reportData.slice(64) === String(doc.appSha256 || "").toLowerCase()]);
+    checks.push(["the app is the one the proxy expected", !!verdict.expected && doc.appSha256 === verdict.expected.appId]);
+    checks.push(["the measurement is the one this machine built", !!verdict.expected && snp.measurement === verdict.expected.measurement]);
+    const key = b64Bytes(doc.transportKey || "");
+    if (crypto.subtle) {
+      checks.push(["its key is the TLS key the proxy pinned", hexOf(await sha256(key)) === verdict.spkiSha256]);
+      if (doc.abi === "enclave-domain-abi/2" && doc.runtime) {
+        // runtime.mjs: rid = sha256(canonical identity), report_data[0:32] = sha256("enclave-bind-v2\n" || key || nonce || rid)
+        const F = ["name", "version", "execution", "targetIsa", "hostIsa", "cpuFeatures", "wx", "cache"];
+        const id = {}; for (const k of [...F].sort()) id[k] = doc.runtime[k];
+        const rid = await sha256(enc.encode(JSON.stringify(id)));
+        const b = await sha256(enc.encode("enclave-bind-v2\n"), key, nonce, rid);
+        checks.push(["report data 0:32 binds that key, the nonce and the runtime (" + doc.runtime.name + " " + doc.runtime.version + ")",
+          snp.reportData.slice(0, 64) === hexOf(b)]);
+      } else {
+        const b = await sha256(key, nonce);
+        checks.push(["report data 0:32 binds that key and the nonce", snp.reportData.slice(0, 64) === hexOf(b)]);
+      }
+    }
+  }
+  return { local: true, verdict, doc, snp, checks, subtle: !!crypto.subtle };
+}
+
 async function loadAtt() {
   const r = await fetch("attestation", { headers: { accept: "application/json" } });
   const d = await r.json().catch(() => null);
@@ -5714,6 +5760,7 @@ async function loadAtt() {
 async function openAtt() {
   attOverlay.classList.add("open");
   $("attClose").focus();
+  if (attLoaded && attLoaded.local) { attLoaded = null; }   // a local proof is re-fetched with a fresh nonce each time
   if (attLoaded) return renderAtt(attLoaded.d, attLoaded.snp, attLoaded.from);
   // One neutral line while the fetch is in flight. It deliberately does NOT
   // branch on the hostname any more: a custom domain is a supported setup, the
@@ -5726,7 +5773,12 @@ async function openAtt() {
     : "Reading this deployment's hardware report…");
   $("attBody").innerHTML = '<p class="att-spin">Fetching the quote…</p>';
   try {
-    attLoaded = await loadAtt();
+    attLoaded = await loadAtt().catch(async (e) => {
+      const l = await loadLocalAtt().catch(() => null);
+      if (l) return l;
+      throw e;
+    });
+    if (attLoaded.local) return renderLocalAtt(attLoaded);
     const { d, snp } = attLoaded;
     const tls = (d.tlsKeyFingerprint || "").replace(/^sha256:/, "");
     // Three separate claims, and only the ones the bytes support get made: a
@@ -5760,6 +5812,46 @@ async function openAtt() {
     a.textContent = "Verify this enclave in your browser";
     fine.appendChild(a);
   }
+}
+function renderLocalAtt(L) {
+  const { verdict, doc, snp, checks } = L;
+  const failed = checks.filter((c) => !c[1]);
+  if (!snp) attStatusLine("warn", "The local proxy verified this guest, but the report this browser fetched could not be parsed");
+  else if (snp.policy.debug) attStatusLine("warn", "This VM's guest policy ALLOWS debug, which lets the host inspect it.");
+  else if (failed.length) attStatusLine("warn", "A check on the report this browser fetched failed: " + failed[0][0]);
+  else attStatusLine("ok", "Verified on this machine: a fresh AMD SEV-SNP report, the measurement and app this machine built, " +
+    "and the key your connection is pinned to");
+  const body = $("attBody");
+  body.innerHTML = "";
+  body.appendChild(attSection("Verified by your enclave CLI", "the local proxy serving this page, " +
+    new Date(verdict.attestedAt).toLocaleTimeString(), [
+    ["verdict", verdict.ok ? "pass" : "fail", "plain"],
+    ["checked", attChips((verdict.checks || []).map((c) => [c, "ok"]))],
+    ["chip", verdict.product ? "AMD EPYC (" + verdict.product + ")" : null, "plain"],
+    ["expected from", verdict.expected && verdict.expected.source, "plain"],
+    ["pinned key", "sha256:" + verdict.spkiSha256],
+  ], attNote("This proxy runs on your machine (enclave local connect). It checked the report's signature chain to AMD's " +
+    "root and the expected measurement before serving a single byte of this page, and checks again whenever the guest restarts.")));
+  const p = snp && snp.policy;
+  body.appendChild(attSection("CPU quote", "fetched by your browser with its own nonce", [
+    ["hardware", "AMD SEV-SNP", "plain"],
+    ["format", doc.format, "plain"],
+    ["measurement", snp && snp.measurement],
+    ["app id", doc.appSha256],
+    ["report data 0:32", snp && snp.reportData.slice(0, 64)],
+    ["policy", p ? p.hex : null],
+    ["", p ? attChips([[p.debug ? "debug enabled" : "debug disabled", p.debug ? "bad" : "ok"],
+      [p.migrateMa ? "migration agent allowed" : "no migration agent", p.migrateMa ? "bad" : "ok"]]) : null],
+    ["TCB", snp ? tcbStr(snp.currentTcb) : null, "plain"],
+    ["runtime", doc.runtime ? [doc.runtime.name, doc.runtime.version, doc.runtime.execution, "W^X " + doc.runtime.wx].join(" · ") : null, "plain"],
+    ["checked here", attChips(checks.map(([t, ok]) => [t, ok ? "ok" : "bad"]))],
+  ], attNote(L.subtle ? "This browser checks what the bytes allow without AMD's certificates: freshness, the app and key " +
+      "the report binds, and that they match what the proxy verified. The signature itself is the proxy's check above."
+    : "This page is not a secure context (plain http on a LAN address), so the browser cannot hash here and the binding " +
+      "checks are left to the proxy's verdict above. Open it on 127.0.0.1 to see them checked in the browser too.")));
+  const fine = $("attFine");
+  fine.textContent = "Started locally with enclave run: there is no platform deployment or public ledger entry, and the expected " +
+    "measurement is the one this machine computed when it built the guest image.";
 }
 function closeAtt() { attOverlay.classList.remove("open"); }
 $("attBtn").addEventListener("click", openAtt);
