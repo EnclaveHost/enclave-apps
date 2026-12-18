@@ -70,6 +70,9 @@
     --err-bg: #fef2f2; --err-border: #fecaca;
     --shadow: 0 4px 24px rgba(0,0,0,.10);
     --accent: #10a37f;
+    /* enclave.host's attestation colours (site/css/src/tokens.css): jade only on hardware evidence, iris for Enclave
+       Shield's masked offload, red for unmasked */
+    --jade: #0a8a63; --iris: #4f5fd6; --danger: #c62828;
   }
   :root[data-theme="dark"] {
     color-scheme: dark;
@@ -84,6 +87,7 @@
     --err-bg: rgba(248,113,113,.08); --err-border: rgba(248,113,113,.30);
     --shadow: 0 8px 32px rgba(0,0,0,.45);
     --accent: #10a37f;
+    --jade: #2FE6A8; --iris: #8FA2FF; --danger: #FF6B6B;
   }
 
   /* Self-hosted color-emoji fallback (Noto COLRv1, served by the app at
@@ -837,6 +841,19 @@
   .att-status.warn { color: var(--warn); }
   /* still fetching: same line, no icon, no colour that means anything */
   .att-status.wait { color: var(--text-3); }
+  /* the two attestations in the popup, in enclave.host's colours: the CPU is a hardware TEE (jade); the GPU is outside the
+     confidential boundary, iris while Shield masks what it sees and red while it computes on plaintext */
+  .att-sec.att-tone { border-left: 3px solid; padding-left: 12px; border-radius: 4px; }
+  .att-sec.att-tone.tee { border-color: var(--jade); background: color-mix(in srgb, var(--jade) 7%, transparent); }
+  .att-sec.att-tone.shield { border-color: var(--iris); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-sec.att-tone.exposed { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, transparent); }
+  .att-pill { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; text-transform: uppercase;
+    letter-spacing: .06em; padding: .2em .6em; border-radius: 5px; border: 1px solid; margin-right: 8px; vertical-align: 1px; }
+  .att-pill.tee { color: var(--jade); border-color: color-mix(in srgb, var(--jade) 45%, transparent); background: color-mix(in srgb, var(--jade) 8%, transparent); }
+  .att-pill.shield { color: var(--iris); border-color: color-mix(in srgb, var(--iris) 40%, transparent); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-pill.exposed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+  .att-reasons { margin: 6px 0 0 18px; padding: 0; font-size: 12px; color: var(--text-2); }
+  .att-reasons li { margin: 2px 0; }
   .api-card {
     background: var(--bg-menu); border: 1px solid var(--border-soft);
     border-radius: 16px; box-shadow: var(--shadow); padding: 20px 22px;
@@ -5709,33 +5726,30 @@ async function loadLocalAtt() {
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const doc = await (await fetch("/.well-known/enclave-attestation?nonce=" + hexOf(nonce), { cache: "no-store" })).json();
   const snp = parseSnp(b64Bytes(doc.report || ""));
-  const checks = [];
-  const enc = new TextEncoder();
-  checks.push(["the report answers this browser's own nonce", doc.nonce === hexOf(nonce)]);
-  if (snp) {
-    checks.push(["report data 32:64 names the app (" + String(doc.appSha256 || "").slice(0, 12) + "…)",
-      snp.reportData.slice(64) === String(doc.appSha256 || "").toLowerCase()]);
-    checks.push(["the app is the one the proxy expected", !!verdict.expected && doc.appSha256 === verdict.expected.appId]);
-    checks.push(["the measurement is the one this machine built", !!verdict.expected && snp.measurement === verdict.expected.measurement]);
+  const L = { local: true, verdict, doc, snp, subtle: !!crypto.subtle, web: null, webError: null };
+  // The whole check, in this browser: the enclave CLI carries AMD's chains (pinned ARK) and hands them over with this
+  // chip's VCEK and AMD's CRL; Enclave's own web verifier (the same code as the site's) judges the report against them.
+  if (!crypto.subtle) { L.webError = "this page is not a secure context (plain http on a LAN address), so WebCrypto is unavailable here"; return L; }
+  try {
+    const col = verdict.collateral || {};
+    const V = await import(new URL(col.verifier || "/.well-known/enclave-connect/verifier.js", location.origin).href);
     const key = b64Bytes(doc.transportKey || "");
-    if (crypto.subtle) {
-      checks.push(["its key is the TLS key the proxy pinned", hexOf(await sha256(key)) === verdict.spkiSha256]);
-      if (doc.abi === "enclave-domain-abi/2" && doc.runtime) {
-        // runtime.mjs: rid = sha256(canonical identity), report_data[0:32] = sha256("enclave-bind-v2\n" || key || nonce || rid)
-        const F = ["name", "version", "execution", "targetIsa", "hostIsa", "cpuFeatures", "wx", "cache"];
-        const id = {}; for (const k of [...F].sort()) id[k] = doc.runtime[k];
-        const rid = await sha256(enc.encode(JSON.stringify(id)));
-        const b = await sha256(enc.encode("enclave-bind-v2\n"), key, nonce, rid);
-        checks.push(["report data 0:32 binds that key, the nonce and the runtime (" + doc.runtime.name + " " + doc.runtime.version + ")",
-          snp.reportData.slice(0, 64) === hexOf(b)]);
-      } else {
-        const b = await sha256(key, nonce);
-        checks.push(["report data 0:32 binds that key and the nonce", snp.reportData.slice(0, 64) === hexOf(b)]);
-      }
-    }
-  }
-  return { local: true, verdict, doc, snp, checks, subtle: !!crypto.subtle };
+    const F = ["name", "version", "execution", "targetIsa", "hostIsa", "cpuFeatures", "wx", "cache"];
+    const id = {}; for (const k of [...F].sort()) id[k] = (doc.runtime || {})[k];
+    const enc = new TextEncoder();
+    const rid = await sha256(enc.encode(JSON.stringify(id)));
+    const binding = await sha256(enc.encode("enclave-bind-v2\n"), key, nonce, rid);
+    const collateral = V.memoryCollateral({ chains: { [col.product]: col.chainPem }, vceks: { [col.product]: b64Bytes(col.vcek) },
+      crls: col.crl ? { [col.product]: b64Bytes(col.crl) } : {} }, "the enclave CLI on this machine");
+    L.keyPinned = hexOf(await sha256(key)) === verdict.spkiSha256;
+    L.web = await V.verifyEvidenceWeb(doc, {
+      policy: { snp: { allowedMeasurements: [verdict.expected.measurement], minTcb: col.minTcb || undefined, crl: col.crl ? "required" : "none" } },
+      context: { transportKeySpki: key, nonce, expectedBinding: binding, expectedAppId: hexBytesOf(verdict.expected.appId) },
+      collateral });
+  } catch (e) { L.webError = e.message || String(e); }
+  return L;
 }
+const hexBytesOf = (h) => new Uint8Array((String(h).match(/../g) || []).map((x) => parseInt(x, 16)));
 
 async function loadAtt() {
   const r = await fetch("attestation", { headers: { accept: "application/json" } });
@@ -5813,45 +5827,78 @@ async function openAtt() {
     fine.appendChild(a);
   }
 }
+// Two attestations, one per place your turn is computed: the CPU (the enclave VM) and the GPU. Each section is blue
+// while Shield is on and red while it is off, because with Shield off the turn leaves the attested VM for the host's card.
+function shieldTone() { return state.shield && state.shield.on === false ? "exposed" : "shield"; }
+// a section heading's pill, as enclave.host draws a pool: the word names it, the colour says what backs it
+function attPill(sec, cls, text, title) {
+  const h = sec.querySelector("h3"); if (!h) return;
+  const p = document.createElement("span"); p.className = "att-pill " + cls; p.textContent = text; if (title) p.title = title;
+  h.prepend(p);
+}
 function renderLocalAtt(L) {
-  const { verdict, doc, snp, checks } = L;
-  const failed = checks.filter((c) => !c[1]);
-  if (!snp) attStatusLine("warn", "The local proxy verified this guest, but the report this browser fetched could not be parsed");
-  else if (snp.policy.debug) attStatusLine("warn", "This VM's guest policy ALLOWS debug, which lets the host inspect it.");
-  else if (failed.length) attStatusLine("warn", "A check on the report this browser fetched failed: " + failed[0][0]);
-  else attStatusLine("ok", "Verified on this machine: a fresh AMD SEV-SNP report, the measurement and app this machine built, " +
-    "and the key your connection is pinned to");
+  const { verdict, doc, snp, web } = L;
+  const on = shieldTone() === "shield";
+  const passed = web && (web.status === "verified" || web.status === "limited") && L.keyPinned;
+  if (!on) attStatusLine("warn", "Shield is off: the enclave below is verified, but your turns are computed unmasked on the host's GPU, outside it");
+  else if (passed) attStatusLine("ok", "Verified in this browser: AMD signed this fresh report, chained to AMD's pinned root, for the app and measurement this machine built");
+  else attStatusLine("warn", "The report could not be fully verified in this browser: " + (L.webError || (web && web.reasons && web.reasons[web.reasons.length - 1]) || "unknown"));
   const body = $("attBody");
   body.innerHTML = "";
-  body.appendChild(attSection("Verified by your enclave CLI", "the local proxy serving this page, " +
-    new Date(verdict.attestedAt).toLocaleTimeString(), [
-    ["verdict", verdict.ok ? "pass" : "fail", "plain"],
-    ["checked", attChips((verdict.checks || []).map((c) => [c, "ok"]))],
-    ["chip", verdict.product ? "AMD EPYC (" + verdict.product + ")" : null, "plain"],
-    ["expected from", verdict.expected && verdict.expected.source, "plain"],
-    ["pinned key", "sha256:" + verdict.spkiSha256],
-  ], attNote("This proxy runs on your machine (enclave local connect). It checked the report's signature chain to AMD's " +
-    "root and the expected measurement before serving a single byte of this page, and checks again whenever the guest restarts.")));
+
+  // --- CPU
   const p = snp && snp.policy;
-  body.appendChild(attSection("CPU quote", "fetched by your browser with its own nonce", [
-    ["hardware", "AMD SEV-SNP", "plain"],
-    ["format", doc.format, "plain"],
+  const cpu = attSection("CPU · AMD SEV-SNP", web ? "verified in this browser: " + web.status : "verified by the enclave CLI", [
+    ["state", on ? "Shield on: your turns are computed inside this VM and its masked offload" : "Shield off: this VM is verified, but your turns are computed outside it", "plain"],
+    ["browser check", web ? attChips([[web.status, passed ? "ok" : "bad"]]) : (L.webError ? "not run: " + L.webError : null)],
     ["measurement", snp && snp.measurement],
     ["app id", doc.appSha256],
-    ["report data 0:32", snp && snp.reportData.slice(0, 64)],
-    ["policy", p ? p.hex : null],
-    ["", p ? attChips([[p.debug ? "debug enabled" : "debug disabled", p.debug ? "bad" : "ok"],
+    ["chip", verdict.product ? "AMD EPYC (" + verdict.product + ")" : null, "plain"],
+    ["policy", p ? attChips([[p.debug ? "debug enabled" : "debug disabled", p.debug ? "bad" : "ok"],
       [p.migrateMa ? "migration agent allowed" : "no migration agent", p.migrateMa ? "bad" : "ok"]]) : null],
     ["TCB", snp ? tcbStr(snp.currentTcb) : null, "plain"],
     ["runtime", doc.runtime ? [doc.runtime.name, doc.runtime.version, doc.runtime.execution, "W^X " + doc.runtime.wx].join(" · ") : null, "plain"],
-    ["checked here", attChips(checks.map(([t, ok]) => [t, ok ? "ok" : "bad"]))],
-  ], attNote(L.subtle ? "This browser checks what the bytes allow without AMD's certificates: freshness, the app and key " +
-      "the report binds, and that they match what the proxy verified. The signature itself is the proxy's check above."
-    : "This page is not a secure context (plain http on a LAN address), so the browser cannot hash here and the binding " +
-      "checks are left to the proxy's verdict above. Open it on 127.0.0.1 to see them checked in the browser too.")));
+    ["pinned key", "sha256:" + verdict.spkiSha256 + (L.keyPinned === false ? " (NOT the report's key)" : "")],
+  ]);
+  // the CPU is a hardware TEE whatever Shield does: jade on a passing report, red if the report did not verify
+  cpu.classList.add("att-tone", passed ? "tee" : "exposed"); cpu.id = "attCpuSec";
+  attPill(cpu, passed ? "tee" : "exposed", passed ? "tee cpu" : "unverified cpu",
+    passed ? "AMD SEV-SNP confidential VM: this browser verified a fresh hardware report" : "the hardware report did not verify in this browser");
+  if (web && web.reasons) {
+    const det = document.createElement("details");
+    det.innerHTML = "<summary>every check the browser ran</summary>";
+    const ul = document.createElement("ul"); ul.className = "att-reasons";
+    for (const r of web.reasons) { const li = document.createElement("li"); li.textContent = r; ul.appendChild(li); }
+    det.appendChild(ul); cpu.appendChild(det);
+  }
+  cpu.appendChild(attNote("The report was fetched by this browser with its own nonce. The enclave CLI on this machine carries AMD's " +
+    "certificate chains (each root pinned by its SHA-256) and handed over this chip's VCEK" + (verdict.collateral && verdict.collateral.crl ? " and AMD's revocation list" : "") +
+    "; the signature chain, the report's signature, the binding to this nonce and key, the app and the measurement were checked here. " +
+    "The expected measurement is the one this machine computed when enclave run built the guest image."));
+  body.appendChild(cpu);
+
+  // --- GPU
+  const g = (verdict.gpu || {})[on ? "masked" : "plain"];
+  const gsec = attSection("GPU · " + (g && g.name ? "NVIDIA " + g.name.replace(/^NVIDIA\s+/, "") : "card"),
+    on ? "Enclave Shield: masked offload" : "plain inference on the host", [
+    ["state", on ? "masked: the card computes on one-time-masked values and never holds your plaintext"
+                 : "UNMASKED: the host machine and this card can see the conversation", "plain"],
+    ["card", g ? [g.uuid, g.pciBus && "PCI " + g.pciBus].filter(Boolean).join(" · ") : null],
+    ["driver", g && g.driver, "plain"],
+    ["memory", g && g.memoryMiB ? Math.round(g.memoryMiB / 1024) + " GB" + (on && g.vramGb ? ", " + g.vramGb + " GB for this app" : "") : null, "plain"],
+    ["hardware report", "none: this card has no confidential-computing mode (NVIDIA's GPU attestation starts with Hopper), so there is no GPU quote to check", "plain"],
+  ], attNote(on
+    ? "What protects your data on this card is the masking, not the card: the one-time pads are drawn and removed by code inside the CPU-attested VM above, and the card only ever sees masked numbers. The card's identity here is the host's own statement (its driver), not a hardware report."
+    : "With Shield off there is nothing to attest on the GPU side: your turns are sent unmasked to the host's inference engine. Turn Shield on in the model menu to keep them inside the attested VM and its masked offload."));
+  gsec.classList.add("att-tone", on ? "shield" : "exposed"); gsec.id = "attGpuSec";
+  attPill(gsec, on ? "shield" : "exposed", on ? "gpu" : "unmasked gpu", on
+    ? "Enclave Shield: masked GPU offload protects activations. The GPU remains outside the confidential boundary."
+    : "Shield off: this card computes on your conversation unmasked, outside the confidential boundary.");
+  body.appendChild(gsec);
+
   const fine = $("attFine");
-  fine.textContent = "Started locally with enclave run: there is no platform deployment or public ledger entry, and the expected " +
-    "measurement is the one this machine computed when it built the guest image.";
+  fine.textContent = "Started locally with enclave run: there is no platform deployment or public ledger entry. The enclave CLI's " +
+    "proxy on this machine also verified this guest before serving this page (" + new Date(verdict.attestedAt).toLocaleTimeString() + ").";
 }
 function closeAtt() { attOverlay.classList.remove("open"); }
 $("attBtn").addEventListener("click", openAtt);
