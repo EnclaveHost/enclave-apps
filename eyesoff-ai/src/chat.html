@@ -1085,8 +1085,8 @@
   .composer-outer { flex: none; padding: 4px 20px 0; }
   #composer {
     display: flex; align-items: flex-end; gap: 8px;
-    max-width: 768px; margin: 0 auto; padding: 10px 10px 10px 20px;
-    background: var(--composer); border-radius: 28px;
+    max-width: 768px; margin: 0 auto; padding: 6px 6px 6px 8px;
+    background: var(--composer); border-radius: 24px;
     border: 1px solid var(--border-soft);
     transition: box-shadow .15s;
   }
@@ -1094,20 +1094,22 @@
   #input {
     flex: 1; resize: none; border: 0; outline: none; background: transparent;
     color: var(--text); font-size: 15.5px; line-height: 1.5; font-family: inherit;
-    max-height: 200px; padding: 6px 0; caret-color: var(--text);
-    /* one line (23.25px) + padding = 35.25px, a hair under the 36px send
+    max-height: 200px; padding: 4px 0; caret-color: var(--text);
+    /* one line (23.25px) + padding = 31.25px, a hair under the 32px send
        button it bottom-aligns with - so a single line sits dead center */
   }
   #input::placeholder { color: var(--text-3); }
+  /* no attach button in front of it (a model without vision): keep the text off the rounded edge */
+  #attachWrap:not(.show) + #input { padding-left: 10px; }
   #sendBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none;
+    width: 32px; height: 32px; border-radius: 50%; flex: none;
     display: flex; align-items: center; justify-content: center;
     background: var(--btn); color: var(--btn-fg); transition: opacity .12s, transform .08s;
   }
   #sendBtn:not(:disabled):active { transform: scale(.92); }
   #sendBtn:disabled { opacity: .25; }
   #stopBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none;
+    width: 32px; height: 32px; border-radius: 50%; flex: none;
     display: flex; align-items: center; justify-content: center;
     background: var(--hover); color: var(--text); transition: transform .08s;
   }
@@ -1116,7 +1118,7 @@
 
   /* ---- attachments. The composer becomes a column when something is
      attached: a thumbnail strip on top, the usual row underneath. */
-  #composer.has-att { flex-direction: column; align-items: stretch; padding-left: 10px; }
+  #composer.has-att { flex-direction: column; align-items: stretch; padding-left: 8px; }
   #composer.has-att .crow { display: flex; align-items: flex-end; gap: 8px; }
   #composer.has-att #input { padding-left: 10px; }
   .crow { display: contents; }
@@ -1144,7 +1146,7 @@
   .att:hover .x, .att:focus-within .x { opacity: 1; }
   .att.pending { display: flex; align-items: center; justify-content: center; }
   #attachBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none; display: flex;
+    width: 32px; height: 32px; border-radius: 50%; flex: none; display: flex;
     align-items: center; justify-content: center; color: var(--text-2);
   }
   #attachBtn:hover { background: var(--hover); color: var(--text); }
@@ -1733,7 +1735,7 @@
         <div id="attachWrap">
           <button id="attachBtn" type="button" aria-label="Add an image"
                   title="Add an image" aria-haspopup="menu" aria-expanded="false">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5l-7.6 7.6a4.5 4.5 0 0 1-6.4-6.4l8-8a3 3 0 0 1 4.3 4.3l-8 8a1.5 1.5 0 0 1-2.2-2.2l7.1-7.1"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
           </button>
           <div id="attachMenu" role="menu" aria-label="Add an image">
             <button class="m-item" type="button" id="menuUpload" role="menuitem">
