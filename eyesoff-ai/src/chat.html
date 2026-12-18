@@ -5903,7 +5903,11 @@ function renderLocalAtt(L) {
   const sws = (L.gpuAtt && L.gpuAtt.switches) || [], topo = L.gpuAtt && L.gpuAtt.topology;
   const swOk = (x) => !!(x.verdict && x.verdict.status === "verified");
   const fabricOk = sws.length ? sws.every(swOk) && !!topo && topo.status === "verified" : !topo || topo.status === "verified";
-  const tee = cards.length > 0 && cards.every(okCard) && fabricOk;
+  // NVLink bridges (cards linked with no switch): both ends attested at best, the link itself only the host's word, so a
+  // bridged set never reads TEE; a refused link map fails the fabric outright
+  const br = L.gpuAtt && L.gpuAtt.bridges;
+  const bridged = !!(br && br.status === "limited"), bridgeBad = !!(br && br.status === "rejected");
+  const tee = cards.length > 0 && cards.every(okCard) && fabricOk && !bridged && !bridgeBad;
   const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "GPU";
   const cardsName = (list) => !list.length ? "no card" : list.length === 1 ? cardName(list[0])
     : list.every((c) => c.name === list[0].name) ? list.length + " × " + cardName(list[0]) : list.length + " cards";
@@ -5998,6 +6002,24 @@ function renderLocalAtt(L) {
       [v.claims && v.claims.bios && "BIOS " + v.claims.bios, (x.tnvl & 1) && (x.tnvl & 2) ? "TNVL locked" : x.tnvl >= 0 ? "TNVL off" : null].filter(Boolean).join(" · ")));
     tbl.appendChild(row);
   }
+  if (br && br.status !== "none") {
+    const byU = new Map(cards.map((c) => [c.uuid, c]));
+    for (const pr of (br.pairs || [])) {
+      const row = el("div", "att-card");
+      const st = el("span", "att-card-st shield", "host-stated");
+      st.title = "both cards attested; the bridge has no attestation of its own, and the link is the host driver's statement";
+      row.append(st, el("span", "att-card-name", "NVLink bridge"),
+        el("span", "att-card-id", short((byU.get(pr.a) || {}).uuid || pr.a) + " ↔ " + short((byU.get(pr.b) || {}).uuid || pr.b)),
+        el("span", "att-card-meta", pr.links + " link" + (pr.links === 1 ? "" : "s") + " · both ends attested"));
+      tbl.appendChild(row);
+    }
+    if (bridgeBad) {
+      const row = el("div", "att-card");
+      row.append(el("span", "att-card-st exposed", "refused"), el("span", "att-card-name", "NVLink links"), el("span", "att-card-id", ""),
+        el("span", "att-card-meta", (br.reasons || []).at(-1) || ""));
+      tbl.appendChild(row);
+    }
+  }
   if (topo || sws.length) {
     const row = el("div", "att-card");
     const ok = fabricOk;
@@ -6015,6 +6037,8 @@ function renderLocalAtt(L) {
     ...cards.flatMap((c) => { const a = atts.get(c.uuid); return a && a.verdict && a.verdict.reasons ? [el("p", null, cardName(c) + " " + short(c.uuid) + ": " + a.verdict.status), list(a.verdict.reasons)] : []; }),
     ...sws.flatMap((x) => x.verdict && x.verdict.reasons ? [el("p", null, "NVSwitch " + short(x.uuid) + ": " + x.verdict.status), list(x.verdict.reasons)] : []),
     ...(topo ? [el("p", null, "NVLink fabric: " + topo.status), list(topo.reasons || [])] : []),
+    ...(br && br.status !== "none" ? [el("p", null, "NVLink bridges: " + br.status), list(br.reasons || []),
+      "A bridged pair is never shown as TEE: the bridge is a passive part with nothing to attest, and NVIDIA's evidence does not bind a GPU to the card at the other end, so which cards are bridged is the host's word. What is checked is that both ends attested, that they agree about the link from both sides, and that no link leads outside these cards."] : []),
   ]));
   body.appendChild(gp);
 
