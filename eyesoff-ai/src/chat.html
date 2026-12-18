@@ -6920,7 +6920,9 @@ function renderModelMenu() {
   // has a plain engine on the host ("off":"gpu") new turns run there, unmasked
   // and fast, and the host can see them; otherwise everything is computed on
   // the enclave's own CPUs and the card sees nothing - slower. The
-  // setting is the guest's, not this browser's, so it is read back, not stored.
+  // setting is the guest's and is read back from it; this browser also keeps
+  // the last choice made here, and puts it back when it finds a guest that
+  // started over (a fresh guest always starts with Shield on).
   if (state.shield) {
     const sseg = node('<div class="seg-row"><span>Shield</span><div class="seg"></div></div>');
     for (const t of ["on", "off"]) {
@@ -6940,6 +6942,7 @@ function renderModelMenu() {
             headers: { "content-type": "application/json" }, body: JSON.stringify({ on: t === "on" }) });
           if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
           state.shield = await res.json();
+          pref("llmchat-shield", state.shield.on ? "on" : "off");
           sseg.querySelectorAll("button").forEach((x) =>
             x.classList.toggle("on", x.textContent === (state.shield.on ? "on" : "off")));
           pill("ok", ICONS.check, state.shield.on
@@ -7155,6 +7158,26 @@ const modelsReady = (async () => {
     const sj = sr.ok ? await sr.json() : null;
     state.shield = sj && sj.available === true ? sj : null;
   } catch (_) { state.shield = null; }
+  // the choice this browser last made: a guest that restarted (or the machine
+  // that rebooted) comes back with Shield on, and only someone using the app
+  // can switch it off - so this tab does, saying so, rather than the host
+  let storedShield = null;
+  try { storedShield = localStorage.getItem("llmchat-shield"); } catch (_) {}
+  if (state.shield && (storedShield === "on" || storedShield === "off") && state.shield.on !== (storedShield === "on")) {
+    try {
+      const res = await fetch("/.well-known/enclave-shield", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ on: storedShield === "on" }) });
+      if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
+      state.shield = await res.json();
+      pill("ok", ICONS.check, state.shield.on
+        ? " Shield back on, as you last left it"
+        : state.shield.off === "gpu"
+          ? " Shield off again, as you last left it - plain GPU, the host can see this conversation"
+          : " Shield off again, as you last left it - computing on the enclave's CPUs", 7000);
+    } catch (err) {
+      pill("fail", ICONS.alert, " Could not restore your Shield choice: " + (err.message || err), 7000);
+    }
+  }
   // the deployment may start the search switch on; a stored choice still wins,
   // being the more recent statement of what this person wants
   if (state.search.default_on === true && storedWeb !== "off") state.webMode = "auto";
