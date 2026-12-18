@@ -1852,7 +1852,21 @@ enum Tok {
         /// ASSISTANT_OPEN_TEXT ids, the same: turn_ids_for needs them AFTER generation, when the session is gone
         /// (asking then failed, so a finished answer never carried its ids and mm37's end parks went unused)
         assistant_open: Vec<u32>,
+        /// the model volume, to open an encode session again when a tool step re-encodes after generation took it
+        volume: String,
     },
+}
+
+thread_local! {
+    /// ONE SLOT A CHAT. The encode session has tokenized and decoded nothing, so it is a fresh sequence: drop_enc()
+    /// leaves it here and the generation that follows takes it (generate_attempt) instead of opening a second
+    /// session. A host caps live sessions, and a chat that held its encode session for the whole request (tools and
+    /// search deployments, so a tool step could re-encode) plus its generation session plus an idle scratch branch
+    /// held three - 16 slots then ran 5 chats while the rest waited at "Preparing".
+    static SPARE_SESSION: std::cell::RefCell<Option<Session>> = const { std::cell::RefCell::new(None) };
+}
+fn take_spare_session() -> Option<Session> {
+    SPARE_SESSION.with(|s| s.borrow_mut().take())
 }
 
 impl Tok {
@@ -1862,12 +1876,18 @@ impl Tok {
                 .encode(text, add_special)
                 .map(|e| e.get_ids().to_vec())
                 .map_err(|e| format!("tokenize: {e}")),
-            Tok::Host { enc, .. } => {
+            Tok::Host { enc, volume, .. } => {
                 let mut b = enc.borrow_mut();
-                let sess = b
-                    .as_mut()
-                    .ok_or("host tokenizer: encode requested after the prompt phase")?;
-                sess.tokenize(text)
+                if b.is_none() {
+                    // the generation took the encode session (or it was dropped): a tool step re-encoding its
+                    // rebuilt prompt gets one back - the spare if nothing took it, else a fresh one, waiting out a
+                    // full engine like any other open
+                    *b = Some(match take_spare_session() {
+                        Some(s) => s,
+                        None => open_encode_session(volume)?,
+                    });
+                }
+                b.as_mut().unwrap().tokenize(text)
             }
         }
     }
@@ -1890,10 +1910,28 @@ impl Tok {
             Tok::Host { assistant_open, .. } => assistant_open.clone(),
         }
     }
-    /// free the encode session's slot; prompt building is over
+    /// prompt building is over: hand the encode session to the generation that follows (SPARE_SESSION), so the
+    /// chat holds one session slot, not two
     fn drop_enc(&self) {
         if let Tok::Host { enc, .. } = self {
-            *enc.borrow_mut() = None;
+            if let Some(s) = enc.borrow_mut().take() {
+                SPARE_SESSION.with(|sp| *sp.borrow_mut() = Some(s));
+            }
+        }
+    }
+}
+
+/// an encode-only session on the model, waiting while every engine slot is taken
+fn open_encode_session(volume: &str) -> Result<Session, String> {
+    let t0 = now_ms();
+    loop {
+        let r = load_by_name(volume)
+            .map_err(|e| format!("host tokenizer: {e:?}"))
+            .and_then(|g| g.init_execution_context().map_err(|e| nn_err("init", e)));
+        match r {
+            Ok(ctx) => return Ok(Session::Ggml { ctx }),
+            Err(e) if e.contains(BUSY_MARKER) && now_ms() - t0 < BUSY_WAIT_BUDGET_MS => sleep_ms(BUSY_POLL_MS),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -1923,6 +1961,7 @@ fn make_tok(cfg: &AppConfig, mode: &str, since: u128) -> Result<Tok, String> {
                         offsets,
                         think_close,
                         assistant_open,
+                        volume: cfg.model_volume.clone(),
                     });
                 }
             }
@@ -2956,9 +2995,25 @@ fn open_spec(
 /// itself through the host's head context, so no draft model, no draft
 /// sessions, half the slot cost of a model-draft rig.
 struct MtpRig {
-    tscr: Session,
+    /// the scratch branch for branch-commit rounds; None when the host keeps recurrent snapshots deep enough to
+    /// rewind on the real sequence (rewind-commit never touches the branch, and an idle branch still held one of the
+    /// engine's session slots for the whole answer - a third of a chat's slots, so a third of the chats that could run)
+    tscr: Option<Session>,
     t_seq: i32,
     tscr_seq: i32,
+}
+/// the scratch branch, for the branch-commit paths that use it
+fn scratch(t: &mut Option<Session>) -> Result<&mut Session, String> {
+    t.as_mut().ok_or_else(|| "internal: a branch-commit round without its scratch branch".to_string())
+}
+/// open the scratch branch only for a host that cannot rewind on the real sequence (rewind_depth 0)
+fn open_scratch(cfg: &AppConfig, target: ExecutionTarget, rewind_depth: i32) -> Result<(Option<Session>, i32), String> {
+    if rewind_depth > 0 {
+        return Ok((None, -1));
+    }
+    let mut t = Session::open(cfg, target)?;
+    let seq = t.caps()?.seq;
+    Ok((Some(t), seq))
 }
 
 fn open_mtp(
@@ -2996,8 +3051,7 @@ fn open_mtp(
         }
     }
     let t_seq = caps.seq;
-    let mut tscr = Session::open(cfg, target)?;
-    let tscr_seq = tscr.caps()?.seq;
+    let (tscr, tscr_seq) = open_scratch(cfg, target, caps.rewind_depth)?;
     Ok(MtpRig { tscr, t_seq, tscr_seq })
 }
 
@@ -3009,10 +3063,9 @@ fn open_lookup(
     target: ExecutionTarget,
     sess: &mut Session,
 ) -> Result<MtpRig, String> {
-    let t_seq = sess.caps()?.seq; // also the host capability probe
-    let mut tscr = Session::open(cfg, target)?;
-    let tscr_seq = tscr.caps()?.seq;
-    Ok(MtpRig { tscr, t_seq, tscr_seq })
+    let caps = sess.caps()?; // also the host capability probe
+    let (tscr, tscr_seq) = open_scratch(cfg, target, caps.rewind_depth)?;
+    Ok(MtpRig { tscr: tscr, t_seq: caps.seq, tscr_seq })
 }
 
 struct GenParams {
@@ -3533,7 +3586,9 @@ fn generate_attempt(
     // context window's KV in the share's VRAM) and fails fast when they are
     // all taken - queue politely: status keepalives out, poll every couple of
     // seconds, give up only after a real wait or when the client hangs up.
+    let spare = if cfg.backend == "ggml" { take_spare_session() } else { None };
     let mut sess = loop {
+        if let Some(s) = spare { break s; }
         match Session::open(cfg, target) {
             Ok(s) => break s,
             Err(e) if e.contains(BUSY_MARKER) => {
@@ -4150,8 +4205,8 @@ fn generate_mtp(
                 sess.mtp_accept(t_fed, &ids)?;
                 t_fed += ids.len();
             } else {
-                tscr.copy_from(t_seq, t_fed)?;
-                rows = tscr.feed_all_mtp(cfg, &ids, t_seq)?;
+                scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+                rows = scratch(&mut tscr)?.feed_all_mtp(cfg, &ids, t_seq)?;
                 let tscr_fed = t_fed + ids.len();
                 sess.mtp_accept(t_fed, &ids)?;
                 sess.copy_from(tscr_seq, tscr_fed)?;
@@ -4277,8 +4332,8 @@ fn generate_mtp(
                 rows = sess.feed_all_mtp(cfg, &feed, t_seq)?;
                 t_fed += feed.len();
             } else {
-                tscr.copy_from(t_seq, t_fed)?;
-                rows = tscr.feed_all_mtp(cfg, &feed, t_seq)?;
+                scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+                rows = scratch(&mut tscr)?.feed_all_mtp(cfg, &feed, t_seq)?;
                 tscr_fed = t_fed + feed.len();
             }
         }
@@ -4631,8 +4686,8 @@ fn generate_lookup(
             rows = sess.feed_all(cfg, &feed)?;
             t_fed += feed.len();
         } else {
-            tscr.copy_from(t_seq, t_fed)?;
-            rows = tscr.feed_all(cfg, &feed)?;
+            scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+            rows = scratch(&mut tscr)?.feed_all(cfg, &feed)?;
             tscr_fed = t_fed + feed.len();
         }
         // -- verify: accept while the target's own sample agrees
@@ -10531,9 +10586,9 @@ fn handle_chat(raw: &serde_json::Value, req: IncomingRequest, out: ResponseOutpa
         // session made that a hard error ("encode requested after the prompt
         // phase", live 2026-08-04). Holding it costs one extra session slot
         // for the request's lifetime; tools deployments run MAX_SESSIONS >= 2.
-        if tl.is_none() && !may_search {
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        // a tool call or the search remedy that rebuilds the prompt re-encodes through a session opened again on
+        // demand (Tok::encode_ids), so the encode session is handed to the generation in every case
+        tok.drop_enc(); // prompt building is over; the generation takes this session
         for (i, (target, tname)) in targets_for(cfg, mode).iter().enumerate() {
             if i > 0 && !send(serde_json::json!({ "notice": format!("gpu failed ({last_err}); retrying on cpu") })) {
                 break;
@@ -11081,10 +11136,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
         let effort =
             resolve_effort(cfg, &tok, &messages, mode, think_open, router_effort, &leg_status);
         let params = gen_params(cfg, &creq, stops, think_open, effort);
-        if tl.is_none() {
-            // see handle_chat: a tool step re-encodes; keep the session then
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        tok.drop_enc(); // prompt building is over; the generation takes this session (a tool step re-encodes on a reopened one)
         for (target, tname) in targets_for(cfg, mode).iter() {
             // re-emit the prompt-side think opening ahead of the first real
             // delta (see handle_chat) so clients receive a complete block
@@ -11355,10 +11407,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
         think_open = opened;
         effort = resolve_effort(cfg, &tok, &messages, mode, think_open, router_effort, &no_status);
         params = gen_params(cfg, &creq, stops, think_open, effort);
-        if tl.is_none() {
-            // see handle_chat: a tool step re-encodes; keep the session then
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        tok.drop_enc(); // prompt building is over; the generation takes this session (a tool step re-encodes on a reopened one)
         for (target, tname) in targets_for(cfg, mode).iter() {
             match generate(cfg, &tok, &prompt_ids, *target, tname, &params, draft_cfg, &sink, &sink) {
                 Ok(s) => {
