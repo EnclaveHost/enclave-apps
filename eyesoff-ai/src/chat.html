@@ -270,6 +270,9 @@
   .seg-row > span { font-size: 12px; color: var(--text-3); font-weight: 500; }
   .seg { display: flex; background: var(--hover); border-radius: 9px; padding: 3px; margin-left: auto; }
   .seg button { padding: 4px 12px; border-radius: 7px; font-size: 12.5px; color: var(--text-2); }
+  .att-shield { padding: 4px 0 10px; border-bottom: 1px solid var(--border-soft); margin-bottom: 10px; }
+  .att-shield .att-shield-hint { font-weight: 400; color: var(--text-3); font-size: 12px; }
+  .att-shield .seg button:disabled { opacity: .5; }
   .seg button.on { background: var(--bg-menu); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 500; }
   .seg button:disabled { opacity: .4; }
 
@@ -1485,6 +1488,11 @@
         </button>
       </div>
       <div class="att-status" id="attStatus"></div>
+      <div class="seg-row att-shield" id="attShield" hidden>
+        <span>Shield</span>
+        <span class="att-shield-hint" id="attShieldHint"></span>
+        <div class="seg"><button type="button" data-on="1">on</button><button type="button" data-on="0">off</button></div>
+      </div>
       <p>This app runs inside a measured confidential VM. The hardware signs a report over its own launch
       measurement and over the TLS key that terminates <em>inside</em> the enclave. Those are the numbers
       below, straight out of the quote.</p>
@@ -5781,6 +5789,7 @@ async function loadAtt() {
 
 async function openAtt() {
   attOverlay.classList.add("open");
+  syncAttShield();
   $("attClose").focus();
   if (attLoaded && attLoaded.local) { attLoaded = null; }   // a local proof is re-fetched with a fresh nonce each time
   if (attLoaded) return renderAtt(attLoaded.d, attLoaded.snp, attLoaded.from);
@@ -5927,6 +5936,36 @@ function renderLocalAtt(L) {
   fine.textContent = "Started locally with enclave run: there is no platform deployment or public ledger entry. The enclave CLI's " +
     "proxy on this machine also verified this guest before serving this page (" + new Date(verdict.attestedAt).toLocaleTimeString() + ").";
 }
+// One way to change Shield, for the model menu and the popup alike: ask the guest, keep the choice in this browser
+async function setShield(on) {
+  const res = await fetch("/.well-known/enclave-shield", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ on }) });
+  if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
+  state.shield = await res.json();
+  pref("llmchat-shield", state.shield.on ? "on" : "off");
+  pill("ok", ICONS.check, state.shield.on
+    ? " Shield on - masked GPU offload"
+    : state.shield.off === "gpu"
+      ? " Shield off - plain GPU, the host can see this conversation"
+      : " Shield off - computing on the enclave's CPUs", 5000);
+}
+// the popup's own switch: changing it re-reads both attestations, since which card serves the turn changes with it
+function syncAttShield() {
+  const row = $("attShield");
+  row.hidden = !state.shield;
+  if (!state.shield) return;
+  row.querySelectorAll("button").forEach((b) => b.classList.toggle("on", (b.dataset.on === "1") === !!state.shield.on));
+  $("attShieldHint").textContent = state.shield.on ? "masked GPU offload"
+    : state.shield.off === "gpu" ? "plain GPU: the host can see this conversation" : "computed on the enclave's CPUs";
+}
+$("attShield").querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
+  const on = b.dataset.on === "1";
+  if (!state.shield || !!state.shield.on === on) return;
+  $("attShield").querySelectorAll("button").forEach((x) => { x.disabled = true; });
+  try { await setShield(on); syncAttShield(); attLoaded = null; await openAtt(); }
+  catch (err) { pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000); }
+  finally { $("attShield").querySelectorAll("button").forEach((x) => { x.disabled = false; }); }
+}));
 function closeAtt() { attOverlay.classList.remove("open"); }
 $("attBtn").addEventListener("click", openAtt);
 $("attClose").addEventListener("click", closeAtt);
@@ -7104,18 +7143,9 @@ function renderModelMenu() {
         e.stopPropagation();
         if ((state.shield.on ? "on" : "off") === t) return;
         try {
-          const res = await fetch("/.well-known/enclave-shield", { method: "POST",
-            headers: { "content-type": "application/json" }, body: JSON.stringify({ on: t === "on" }) });
-          if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
-          state.shield = await res.json();
-          pref("llmchat-shield", state.shield.on ? "on" : "off");
+          await setShield(t === "on");
           sseg.querySelectorAll("button").forEach((x) =>
             x.classList.toggle("on", x.textContent === (state.shield.on ? "on" : "off")));
-          pill("ok", ICONS.check, state.shield.on
-            ? " Shield on - masked GPU offload"
-            : state.shield.off === "gpu"
-              ? " Shield off - plain GPU, the host can see this conversation"
-              : " Shield off - computing on the enclave's CPUs", 5000);
         } catch (err) {
           pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000);
         }
