@@ -5091,7 +5091,7 @@ async function run(chat) {
     // prior assistant turns go back WITHOUT their <think> blocks - the
     // reasoning-model convention (and it keeps the context window for content)
     const payload = buildPayload(chat);
-    const res = await fetch("chat", {
+    const res = await chatFetch("chat", {
       method: "POST",
       // the chat's Enclave session key rides along only here, to this app's
       // own origin, only while the session is live (sessHeaders), and only
@@ -5762,6 +5762,86 @@ async function sha256(...parts) {
   let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
   return new Uint8Array(await crypto.subtle.digest("SHA-256", all));
 }
+// MANY CHATS AT ONCE. A browser opens at most six HTTP/1.1 connections to a site, and a chat holds one open for its
+// whole streamed answer, so behind a plain-http origin (enclave run's local proxy) a seventh chat at once waited inside
+// the browser - unsent, "Preparing..." - until an older one finished. The local proxy carries requests over one
+// WebSocket instead (/.well-known/enclave-connect/mux, cli/connect.mjs), which that limit does not count; elsewhere
+// (no proxy there) the first attempt fails and every request goes by fetch as before.
+const MUX_PATH = "/.well-known/enclave-connect/mux";
+let muxWs = null, muxOpening = null, muxBroken = false, muxSeq = 0;
+const muxCalls = new Map();
+function muxOpen() {
+  if (muxWs && muxWs.readyState === 1) return Promise.resolve(muxWs);
+  if (muxOpening) return muxOpening;
+  muxOpening = new Promise((resolve, reject) => {
+    let ws;
+    try { ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + MUX_PATH); }
+    catch (e) { muxOpening = null; return reject(e); }
+    ws.binaryType = "arraybuffer";
+    const t = setTimeout(() => { try { ws.close(); } catch (_) {} }, 4000);
+    ws.onopen = () => { clearTimeout(t); muxWs = ws; muxOpening = null; resolve(ws); };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      clearTimeout(t);
+      if (muxWs !== ws) { muxOpening = null; reject(new Error("no request mux here")); return; }
+      muxWs = null;
+      for (const c of muxCalls.values()) c.fail(new Error("the connection to the local proxy closed"));
+      muxCalls.clear();
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") {
+        const v = new DataView(ev.data), id = v.getUint32(0, true), c = muxCalls.get(id);
+        if (c) c.chunk(new Uint8Array(ev.data, 4));
+        return;
+      }
+      let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+      const c = muxCalls.get(m.id);
+      if (!c) return;
+      if (m.status !== undefined) c.head(m.status, m.headers || {});
+      else if (m.end) { muxCalls.delete(m.id); c.end(); }
+      else if (m.error) { muxCalls.delete(m.id); c.fail(new Error(m.error)); }
+    };
+  });
+  return muxOpening;
+}
+async function chatFetch(path, init) {
+  if (!muxBroken) {
+    let ws = null;
+    try { ws = await muxOpen(); } catch (_) { muxBroken = true; }
+    if (ws) {
+      const url = new URL(path, document.baseURI);
+      const id = ++muxSeq;
+      return await new Promise((resolve, reject) => {
+        let ctrl;
+        const body = new ReadableStream({ start(c) { ctrl = c; }, cancel() { try { ws.send(JSON.stringify({ id, cancel: true })); } catch (_) {} muxCalls.delete(id); } });
+        let headed = false;
+        muxCalls.set(id, {
+          head: (status, headers) => { headed = true; resolve(new Response(body, { status, headers })); },
+          chunk: (b) => { try { ctrl.enqueue(b); } catch (_) {} },
+          end: () => { try { ctrl.close(); } catch (_) {} },
+          fail: (e) => { if (!headed) reject(e); else try { ctrl.error(e); } catch (_) {} },
+        });
+        const sig = init && init.signal;
+        if (sig) {
+          const abort = () => {
+            try { ws.send(JSON.stringify({ id, cancel: true })); } catch (_) {}
+            muxCalls.delete(id);
+            const e = sig.reason instanceof Error ? sig.reason : new DOMException("aborted", "AbortError");
+            if (!headed) reject(e); else try { ctrl.error(e); } catch (_) {}
+          };
+          if (sig.aborted) return abort();
+          sig.addEventListener("abort", abort, { once: true });
+        }
+        const headers = {};
+        new Headers((init && init.headers) || {}).forEach((v, k) => { headers[k] = v; });
+        ws.send(JSON.stringify({ id, method: (init && init.method) || "GET", path: url.pathname + url.search, headers,
+          body: init && typeof init.body === "string" ? init.body : undefined }));
+      });
+    }
+  }
+  return fetch(path, init);
+}
+
 async function loadLocalAtt() {
   const vr = await fetch("/.well-known/enclave-connect", { cache: "no-store" });
   const verdict = vr.ok ? await vr.json().catch(() => null) : null;
