@@ -2498,6 +2498,45 @@ impl Session {
         Ok((drafts, rows))
     }
 
+    /// A batched step that keeps the draft head fed: one token, merged by the host with the other chats' steps, its
+    /// row kept for this sequence's head (`fresh` starts the kept rows over). Returns the row, the rows kept so far
+    /// (None when the host could not keep this one, or predates keeping: the head then cannot be caught up), and
+    /// whether another chat is still generating on the engine.
+    fn feed_keep(&mut self, cfg: &AppConfig, id: u32, fresh: bool) -> Result<(Row, Option<usize>, bool), String> {
+        alive()?;
+        let Session::Ggml { ctx } = self else {
+            return Err("batched decoding needs the ggml backend".into());
+        };
+        let outs = pool_retry(|_| {
+            ctx.compute(vec![
+                ("tokens".to_string(), Tensor::new(&[1, 1], TensorType::I32, &(id as i32).to_le_bytes())),
+                ("mtp_keep".to_string(), Tensor::new(&[1], TensorType::I32, &(if fresh { 2i32 } else { 1i32 }).to_le_bytes())),
+                topk_input(),
+                timing_input(),
+            ]).map_err(|e| nn_err("feed", e))
+        })?;
+        note_timing("feed", &outs);
+        let int = |name: &str| outs.iter().find(|(n, _)| n == name).and_then(|(_, t)| t.data().get(0..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let kept = int("kept").filter(|&k| k > 0).map(|k| k as usize);
+        let shared = int("shared").map(|v| v != 0).unwrap_or(true);
+        let mut rows = rows_from_outs(&outs, 1, cfg.vocab)?;
+        Ok((rows.pop().unwrap(), kept, shared))
+    }
+
+    /// Feed the rows kept by batched steps (from position `pos0`) into the draft head: it stands on the latest
+    /// position again and speculative rounds can resume. Returns the rows fed.
+    fn mtp_catchup(&mut self, pos0: usize) -> Result<usize, String> {
+        let Session::Ggml { ctx } = self else {
+            return Err("speculative decoding needs the ggml backend".into());
+        };
+        let outs = ctx
+            .compute(vec![("mtp_catchup".to_string(), Tensor::new(&[1], TensorType::I32, &(pos0 as i32).to_le_bytes())), timing_input()])
+            .map_err(|e| nn_err("mtp_catchup", e))?;
+        note_timing("mtp_catchup", &outs);
+        let n = outs.iter().find(|(n, _)| n == "observed").and_then(|(_, t)| t.data().get(0..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))).unwrap_or(0);
+        Ok(n.max(0) as usize)
+    }
+
     /// ggml only: mirror a verify round's accepted tokens into the MTP head
     /// (pairs them with the rows harvested by the last mtp-flagged pass).
     fn mtp_accept(&mut self, pos0: usize, tokens: &[u32]) -> Result<(), String> {
@@ -4037,8 +4076,13 @@ fn generate_mtp(
     let mut pending = pick_row(&mut t_logits, &recent, &p.sample, &mut rng);
     // BATCHED: set once the host refused a round because another chat is generating on the same engine. A speculative
     // round takes the decode turn alone, so beside other chats it costs everyone time; a plain step merges with theirs
-    // into one pass over the weights. The rest of this answer goes plain (the head stops being fed, so it is not resumed).
+    // into one pass over the weights. Each batched step keeps its row for the draft head; once this chat is alone again
+    // (two steps running), the head catches up on those rows and drafting resumes. A step whose row could not be kept
+    // (an older host, a batch mixed with a prefill) leaves the rest of the answer batched.
     let mut batched = false;
+    let mut keep_from: Option<usize> = None; // position of the first kept row (None = cannot catch up)
+    let mut kept_rows = 0usize;
+    let mut alone = 0u32;
     'outer: loop {
         if cfg.eos.contains(&pending) { break; }
         if out.generated.len() >= p.max_new { finish = "length"; break; }
@@ -4069,6 +4113,8 @@ fn generate_mtp(
         //    head, branch adopted - so the MTP head never goes stale on
         //    tokens the server chose rather than the model.
         if think.over(&out) {
+            // a forced close mirrors straight into the head; kept rows from before it could no longer be lined up
+            if batched { keep_from = None; }
             let _ = status(&think.note());
             if !out.push_forced(&think.close) {
                 break 'outer;
@@ -4101,9 +4147,28 @@ fn generate_mtp(
             pending = pick_row(&mut rows[last], &recent, &p.sample, &mut rng);
             continue 'outer;
         }
-        // -- sharing the engine: one plain step, merged by the host with the other chats' steps
+        // -- sharing the engine: one plain step, merged by the host with the other chats' steps, its row kept for the head
         if batched {
-            let mut row = sess.feed(cfg, &[pending], true)?;
+            if let (Some(from), true) = (keep_from, alone >= 2) {
+                // alone again: bring the head up to date on everything decoded batched, then draft from here
+                if sess.mtp_catchup(from).map(|n| n == kept_rows && n > 0).unwrap_or(false) {
+                    batched = false;
+                    keep_from = None;
+                    alone = 0;
+                    let _ = status("alone on the engine again: drafting resumed");
+                } else {
+                    keep_from = None; // the head could not catch up: finish batched
+                }
+            }
+        }
+        if batched {
+            let fresh = kept_rows == 0;
+            let (mut row, kept, shared) = sess.feed_keep(cfg, pending, fresh)?;
+            match kept {
+                Some(n) if keep_from.is_some() && n == kept_rows + 1 => kept_rows = n,
+                _ => keep_from = None,
+            }
+            alone = if shared { 0 } else { alone + 1 };
             t_fed += 1;
             let recent = out.recent(prompt_ids, p.sample.rep_window);
             pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
@@ -4132,7 +4197,22 @@ fn generate_mtp(
                 Err(e) if e.contains("[mtp_shared]") => {
                     batched = true;
                     let _ = status("another chat is generating: decoding together with it (batched) instead of drafting alone");
-                    let mut row = sess.feed(cfg, &[pending], true)?;
+                    // the round carried the last round's observe and did not land it: land it now, so the head has
+                    // everything before this point and the kept rows start exactly here
+                    keep_from = Some(t_fed);
+                    if let Some((op, ot)) = obs_now.as_ref() {
+                        if sess.mtp_accept(*op, ot).is_err() { keep_from = None; }
+                    }
+                    kept_rows = 0;
+                    alone = 0;
+                    // `pending` is already in the answer (pushed at the top of the loop): it must be FED here, as the
+                    // first batched step, before the loop goes round again - going round without it repeats the token
+                    let (mut row, kept, shared) = sess.feed_keep(cfg, pending, true)?;
+                    match kept {
+                        Some(1) if keep_from.is_some() => kept_rows = 1,
+                        _ => keep_from = None,
+                    }
+                    alone = if shared { 0 } else { 1 };
                     t_fed += 1;
                     let recent = out.recent(prompt_ids, p.sample.rep_window);
                     pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
