@@ -872,11 +872,14 @@
   .att-panel-head .name { font-size: 13px; font-weight: 600; color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .att-panel-head .seg { margin-left: 0; }
   .att-panel .say { font-size: 12.5px; color: var(--text-2); margin: 4px 0 6px; line-height: 1.45; }
-  .att-callout { display: flex; align-items: center; gap: 10px; font-size: 12.5px; line-height: 1.4; color: var(--text);
-    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); background: color-mix(in srgb, var(--danger) 9%, transparent);
-    border-radius: 8px; padding: 7px 10px; margin: 2px 0 7px; }
-  .att-callout button { flex: none; font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 7px;
-    background: var(--iris); color: #10142b; }
+  .att-warn-line { font-size: 12.5px; line-height: 1.45; color: var(--danger); margin: 0 0 6px; }
+  .att-cards { display: grid; grid-template-columns: auto auto 1fr auto; gap: 3px 10px; font-size: 12px; align-items: baseline; margin: 2px 0 1px; }
+  .att-card { display: contents; }
+  .att-card-st { font: 600 10.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .05em; }
+  .att-card-st.tee { color: var(--jade); } .att-card-st.shield { color: var(--iris); } .att-card-st.exposed { color: var(--danger); }
+  .att-card-name { color: var(--text); white-space: nowrap; }
+  .att-card-id { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att-card-meta { color: var(--text-3); white-space: nowrap; }
   .att-kv { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 3px 10px; font-size: 12px; align-items: baseline; }
   .att-kv dt { color: var(--text-3); white-space: nowrap; }
   .att-kv dd { color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5890,10 +5893,16 @@ function renderLocalAtt(L) {
   const on = shieldTone() === "shield";
   const passed = web && (web.status === "verified" || web.status === "limited") && L.keyPinned;
   $("attOverlay").querySelector(".api-card").classList.add("local");
-  const masked = (verdict.gpu || {}).masked, plain = (verdict.gpu || {}).plain;
-  const g = on ? masked : plain;
-  const ga = L.gpuAtt, gv = ga && ga.verdict, tee = !!(gv && gv.status === "verified");
-  const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "the GPU";
+  const arr = (x) => Array.isArray(x) ? x : x ? [x] : [];
+  const masked = arr((verdict.gpu || {}).masked), plain = arr((verdict.gpu || {}).plain);
+  const cards = on ? masked : plain;
+  // each card's own attestation, by UUID; the panel is a TEE only when every card serving this mode verified
+  const atts = new Map(((L.gpuAtt && L.gpuAtt.cards) || []).map((a) => [a.uuid, a]));
+  const okCard = (c) => { const a = atts.get(c.uuid); return !!(a && a.verdict && a.verdict.status === "verified"); };
+  const tee = cards.length > 0 && cards.every(okCard);
+  const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "GPU";
+  const cardsName = (list) => !list.length ? "no card" : list.length === 1 ? cardName(list[0])
+    : list.every((c) => c.name === list[0].name) ? list.length + " × " + cardName(list[0]) : list.length + " cards";
   if (!passed) attStatusLine("warn", "The enclave's report did not fully verify in this browser: " + (L.webError || (web && web.reasons && web.reasons.at(-1)) || "unknown"));
   else if (!on) attStatusLine("warn", "Shield is off: the CPU enclave is verified, but your turns are computed unmasked on the host's GPU");
   else attStatusLine("ok", tee ? "Verified: the CPU enclave and the GPU both attested" : "Verified: the CPU enclave attested, and Shield masks everything the GPU sees");
@@ -5932,45 +5941,56 @@ function renderLocalAtt(L) {
   };
   const list = (lines) => { const ul = el("ul", "att-reasons"); for (const t of lines) ul.appendChild(el("li", null, t)); return ul; };
 
-  // --- the GPU, with the switch that decides which card serves your turns and whether it sees them masked
+  // --- the GPUs, with the one switch that decides which cards serve your turns and whether they see them masked
   const seg = el("div", "seg");
   for (const t of ["on", "off"]) {
     const b = el("button", (on ? "on" : "off") === t ? "on" : "", t); b.type = "button";
-    b.title = t === "on" ? "Shield on: the GPU only sees one-time-masked numbers" : "Shield off: plain GPU inference, the host can see the conversation";
+    b.title = t === "on" ? "Shield on: the GPUs only see one-time-masked numbers" : "Shield off: plain GPU inference, the host can see the conversation";
     b.addEventListener("click", () => flipShield(t === "on", seg));
     seg.appendChild(b);
   }
-  const sh = el("span", "att-shield-hint", "Shield"); sh.style.fontSize = "12px"; sh.style.color = "var(--text-3)";
+  const sh = el("span", null, "Shield"); sh.style.fontSize = "12px"; sh.style.color = "var(--text-3)";
   const ctl = el("span"); ctl.style.display = "flex"; ctl.style.alignItems = "center"; ctl.style.gap = "7px"; ctl.append(sh, seg);
   const gtone = tee ? "tee" : on ? "shield" : "exposed";
+  const many = cards.length > 1;
   const gp = panel(gtone, tee ? "tee gpu" : on ? "gpu" : "unmasked gpu",
-    tee ? "NVIDIA confidential computing: the card's own attestation report verified"
-      : on ? "Enclave Shield: masked GPU offload. The GPU remains outside the confidential boundary."
-      : "Shield off: this card computes on your conversation unmasked, outside the confidential boundary.",
-    "GPU · " + cardName(g), ctl);
+    tee ? "NVIDIA confidential computing: every card's own attestation report verified"
+      : on ? "Enclave Shield: masked GPU offload. The GPUs remain outside the confidential boundary."
+      : "Shield off: these cards compute on your conversation unmasked, outside the confidential boundary.",
+    (many ? "GPUs · " : "GPU · ") + cardsName(cards), ctl);
   gp.id = "attGpuSec";
   gp.appendChild(el("p", "say", tee
-    ? (on ? "The card attested itself to the CLI, and Shield masks everything it computes on." : "The card attested itself to the CLI, but Shield is off: it computes on your conversation in the clear.")
-    : on ? "Shield is on: the card only ever sees one-time-masked numbers, never your conversation. It has no hardware report of its own; the masking is done inside the CPU enclave below."
-    : "Shield is off: your turns go unmasked to the host's inference engine, and the host machine and this card can see the conversation."));
+    ? (on ? `${many ? "Every card" : "The card"} attested itself to the CLI, and Shield masks everything ${many ? "they compute" : "it computes"} on.`
+          : `${many ? "Every card" : "The card"} attested itself to the CLI, but Shield is off: ${many ? "they compute" : "it computes"} on your conversation in the clear.`)
+    : on ? `Shield is on: ${many ? "each card" : "the card"} only ever sees one-time-masked numbers, never your conversation. The masking is done inside the CPU enclave below.`
+    : "Shield is off: your turns go unmasked to the host's inference engine, and the host machine and " + (many ? "these cards" : "this card") + " can see the conversation."));
   if (!on) {
-    const c = el("div", "att-callout");
-    c.appendChild(el("span", null, "Turn Shield on to secure the GPU: your turns then go to " + cardName(masked) +
-      " under one-time masks, computed and unmasked inside the attested enclave. Slower, but the card never sees your conversation."));
-    const b = el("button", null, "Turn Shield on"); b.type = "button";
-    b.addEventListener("click", () => flipShield(true, seg));
-    c.appendChild(b);
+    const c = el("p", "att-warn-line", "Turn Shield on to secure the GPU: your turns then go to " + cardsName(masked) +
+      " under one-time masks, computed and unmasked inside the attested enclave. Slower, but no GPU sees your conversation.");
     gp.appendChild(c);
   }
-  const cc = ga ? (ga.cc ? "on, " + (ga.state && ga.state.environment === 2 ? "production" : "not production") + (ga.state && ga.state.devtools ? ", devtools" : "") : "off") : "not read";
-  gp.appendChild(kv([
-    ["card", g && g.uuid, "mono"], ["driver", (gv && gv.claims && gv.claims.driverVersion) || (g && g.driver)],
-    ["CC mode", cc], ["memory", g && g.memoryMiB ? Math.round(g.memoryMiB / 1024) + " GB" + (on && g.vramGb ? " (" + g.vramGb + " for this app)" : "") : null],
-    ...(gv ? [["verdict", attChips([[gv.status, tee ? "ok" : "bad"]])], ["VBIOS", gv.claims && gv.claims.vbiosVersion]] : []),
+  // one row per card: what it is and what it proved
+  const ccOf = (a) => !a ? "not read" : a.cc ? "CC on" + (a.state && a.state.environment !== 2 ? " (not production)" : "") + (a.state && a.state.devtools ? " (devtools)" : "") : "CC off";
+  const tbl = el("div", "att-cards");
+  for (const c of cards) {
+    const a = atts.get(c.uuid), v = a && a.verdict, ok = okCard(c);
+    const row = el("div", "att-card");
+    const st = el("span", "att-card-st " + (ok ? "tee" : on ? "shield" : "exposed"), ok ? "attested" : on ? "masked" : "unmasked");
+    st.title = ok ? "this card's NVIDIA CC report verified" : (v ? "CC report: " + v.status + " - " + (v.reasons || []).at(-1) : (a && a.reason) || "no CC report");
+    const id = el("span", "att-card-id", short(c.uuid)); id.title = c.uuid + "  (click to copy)"; id.style.cursor = "copy";
+    id.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(c.uuid));
+    row.append(st, el("span", "att-card-name", many ? cardName(c) : ""), id,
+      el("span", "att-card-meta", [ (v && v.claims && v.claims.driverVersion) || c.driver, c.memoryMiB ? Math.round(c.memoryMiB / 1024) + " GB" : null, ccOf(a) ].filter(Boolean).join(" · ")));
+    tbl.appendChild(row);
+  }
+  if (!cards.length) tbl.appendChild(el("div", "att-card", "no card is configured for this mode"));
+  gp.appendChild(tbl);
+  const passedCards = cards.filter(okCard);
+  gp.appendChild(how("how this was checked", [
+    "Each card attests on its own: the enclave CLI reads that card's SPDM measurement report over this page's nonce and checks its certificate chain to NVIDIA's Device Identity CA, the report's signature, and every measurement against NVIDIA's reference values for its driver and VBIOS (signed under NVIDIA's CoRIM root; both roots are pinned in the CLI). The panel turns TEE only when every card serving this mode passes" + (cards.length ? ` (${passedCards.length} of ${cards.length} here)` : "") + ". Not checked: certificate revocation (NVIDIA OCSP), and the links between cards (NVLink or NVSwitch attestation, for multi-GPU CC).",
+    "A card without CC mode has no report: there the protection is the Shield masking, done by code inside the CPU-attested enclave, and the card's name, UUID and driver are the host's own statement (nvidia-smi).",
+    ...cards.flatMap((c) => { const a = atts.get(c.uuid); return a && a.verdict && a.verdict.reasons ? [el("p", null, cardName(c) + " " + short(c.uuid) + ": " + a.verdict.status), list(a.verdict.reasons)] : []; }),
   ]));
-  gp.appendChild(how("how this was checked", tee
-    ? ["The enclave CLI read this card's SPDM measurement report over this page's nonce, and checked: its certificate chain to NVIDIA's Device Identity CA, the report's signature, NVIDIA's reference measurements for its driver and VBIOS (signed under NVIDIA's CoRIM root, both roots pinned in the CLI), and every measurement against them. Not checked: " + (gv.omissions || []).join("; ") + ".", list(gv.reasons || [])]
-    : ["CC mode " + cc + (ga && ga.reason ? " (" + ga.reason + ")" : "") + ": this card has no confidential-computing report to check, so the GPU's protection is the Shield masking, done by code inside the CPU-attested enclave. The card's name, UUID and driver are the host's own statement (nvidia-smi), not hardware evidence. A card in NVIDIA CC mode is verified by the enclave CLI and shown here as TEE GPU."]));
   body.appendChild(gp);
 
   // --- the CPU: a hardware TEE whatever Shield does
