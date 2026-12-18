@@ -5726,7 +5726,15 @@ async function loadLocalAtt() {
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const doc = await (await fetch("/.well-known/enclave-attestation?nonce=" + hexOf(nonce), { cache: "no-store" })).json();
   const snp = parseSnp(b64Bytes(doc.report || ""));
-  const L = { local: true, verdict, doc, snp, subtle: !!crypto.subtle, web: null, webError: null };
+  const L = { local: true, verdict, doc, snp, subtle: !!crypto.subtle, web: null, webError: null, gpuAtt: null };
+  // the GPU's own attestation, where its card has a confidential-computing mode: NVML evidence over a nonce of this
+  // page's, verified by the enclave CLI against NVIDIA's pinned roots and reference measurements
+  try {
+    const gn = crypto.getRandomValues(new Uint8Array(32));
+    const role = state.shield && state.shield.on === false ? "plain" : "masked";
+    const gr = await fetch("/.well-known/enclave-connect/gpu?role=" + role + "&nonce=" + hexOf(gn), { cache: "no-store" });
+    if (gr.ok) L.gpuAtt = await gr.json();
+  } catch (_) {}
   // The whole check, in this browser: the enclave CLI carries AMD's chains (pinned ARK) and hands them over with this
   // chip's VCEK and AMD's CRL; Enclave's own web verifier (the same code as the site's) judges the report against them.
   if (!crypto.subtle) { L.webError = "this page is not a secure context (plain http on a LAN address), so WebCrypto is unavailable here"; return L; }
@@ -5877,23 +5885,42 @@ function renderLocalAtt(L) {
     "The expected measurement is the one this machine computed when enclave run built the guest image."));
   body.appendChild(cpu);
 
-  // --- GPU
+  // --- GPU: jade only when the card itself attested (NVIDIA CC mode, verified); otherwise iris while Shield masks what it
+  // sees, red while it computes on plaintext
   const g = (verdict.gpu || {})[on ? "masked" : "plain"];
+  const ga = L.gpuAtt, gv = ga && ga.verdict, tee = !!(gv && gv.status === "verified");
+  const ccRow = ga ? (ga.cc ? "on" + (ga.state ? " · " + (ga.state.environment === 2 ? "production" : "not production") +
+      (ga.state.devtools ? " · devtools" : "") : "") : "off: " + (ga.reason || "no report")) : "not read";
   const gsec = attSection("GPU · " + (g && g.name ? "NVIDIA " + g.name.replace(/^NVIDIA\s+/, "") : "card"),
-    on ? "Enclave Shield: masked offload" : "plain inference on the host", [
-    ["state", on ? "masked: the card computes on one-time-masked values and never holds your plaintext"
-                 : "UNMASKED: the host machine and this card can see the conversation", "plain"],
+    tee ? "NVIDIA confidential computing, verified by the enclave CLI" : on ? "Enclave Shield: masked offload" : "plain inference on the host", [
+    ["state", tee ? (on ? "attested: the card's own report verified, and Shield masks what it computes on"
+                        : "attested: the card's own report verified; Shield is off, so it computes on your conversation in the clear")
+               : on ? "masked: the card computes on one-time-masked values and never holds your plaintext"
+                    : "UNMASKED: the host machine and this card can see the conversation", "plain"],
+    ["CC mode", ccRow, "plain"],
+    ["verdict", gv ? attChips([[gv.status, tee ? "ok" : "bad"], ...(gv.omissions || []).map((o) => ["not checked: " + o, ""])]) : null],
     ["card", g ? [g.uuid, g.pciBus && "PCI " + g.pciBus].filter(Boolean).join(" · ") : null],
-    ["driver", g && g.driver, "plain"],
+    ["driver", (gv && gv.claims && gv.claims.driverVersion) || (g && g.driver), "plain"],
+    ["VBIOS", gv && gv.claims && gv.claims.vbiosVersion, "plain"],
     ["memory", g && g.memoryMiB ? Math.round(g.memoryMiB / 1024) + " GB" + (on && g.vramGb ? ", " + g.vramGb + " GB for this app" : "") : null, "plain"],
-    ["hardware report", "none: this card has no confidential-computing mode (NVIDIA's GPU attestation starts with Hopper), so there is no GPU quote to check", "plain"],
-  ], attNote(on
+    ["hardware report", tee ? null : "none: this card is not in confidential-computing mode, so there is no GPU quote to check", "plain"],
+  ], attNote(tee
+    ? "The enclave CLI read this card's SPDM measurement report over this page's nonce and checked it: the attestation chain to NVIDIA's Device Identity CA and the reference measurements' signatures to NVIDIA's CoRIM root (both pinned in the CLI), the report's signature, and every measurement against NVIDIA's published values for its driver and VBIOS."
+    : on
     ? "What protects your data on this card is the masking, not the card: the one-time pads are drawn and removed by code inside the CPU-attested VM above, and the card only ever sees masked numbers. The card's identity here is the host's own statement (its driver), not a hardware report."
     : "With Shield off there is nothing to attest on the GPU side: your turns are sent unmasked to the host's inference engine. Turn Shield on in the model menu to keep them inside the attested VM and its masked offload."));
-  gsec.classList.add("att-tone", on ? "shield" : "exposed"); gsec.id = "attGpuSec";
-  attPill(gsec, on ? "shield" : "exposed", on ? "gpu" : "unmasked gpu", on
-    ? "Enclave Shield: masked GPU offload protects activations. The GPU remains outside the confidential boundary."
+  gsec.classList.add("att-tone", tee ? "tee" : on ? "shield" : "exposed"); gsec.id = "attGpuSec";
+  attPill(gsec, tee ? "tee" : on ? "shield" : "exposed", tee ? "tee gpu" : on ? "gpu" : "unmasked gpu", tee
+    ? "NVIDIA confidential computing: the card's own attestation report verified"
+    : on ? "Enclave Shield: masked GPU offload protects activations. The GPU remains outside the confidential boundary."
     : "Shield off: this card computes on your conversation unmasked, outside the confidential boundary.");
+  if (gv && gv.reasons && gv.reasons.length) {
+    const det = document.createElement("details");
+    det.innerHTML = "<summary>every check the CLI ran on the GPU</summary>";
+    const ul = document.createElement("ul"); ul.className = "att-reasons";
+    for (const t of gv.reasons) { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); }
+    det.appendChild(ul); gsec.appendChild(det);
+  }
   body.appendChild(gsec);
 
   const fine = $("attFine");
