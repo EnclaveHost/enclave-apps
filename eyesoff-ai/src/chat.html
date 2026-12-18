@@ -5899,7 +5899,11 @@ function renderLocalAtt(L) {
   // each card's own attestation, by UUID; the panel is a TEE only when every card serving this mode verified
   const atts = new Map(((L.gpuAtt && L.gpuAtt.cards) || []).map((a) => [a.uuid, a]));
   const okCard = (c) => { const a = atts.get(c.uuid); return !!(a && a.verdict && a.verdict.status === "verified"); };
-  const tee = cards.length > 0 && cards.every(okCard);
+  // the fabric between them: every NVSwitch on the host attested, and the cards' NVLinks end exactly on those switches
+  const sws = (L.gpuAtt && L.gpuAtt.switches) || [], topo = L.gpuAtt && L.gpuAtt.topology;
+  const swOk = (x) => !!(x.verdict && x.verdict.status === "verified");
+  const fabricOk = sws.length ? sws.every(swOk) && !!topo && topo.status === "verified" : !topo || topo.status === "verified";
+  const tee = cards.length > 0 && cards.every(okCard) && fabricOk;
   const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "GPU";
   const cardsName = (list) => !list.length ? "no card" : list.length === 1 ? cardName(list[0])
     : list.every((c) => c.name === list[0].name) ? list.length + " × " + cardName(list[0]) : list.length + " cards";
@@ -5984,12 +5988,33 @@ function renderLocalAtt(L) {
     tbl.appendChild(row);
   }
   if (!cards.length) tbl.appendChild(el("div", "att-card", "no card is configured for this mode"));
+  for (const x of sws) {
+    const ok = swOk(x), v = x.verdict || {};
+    const row = el("div", "att-card");
+    const st = el("span", "att-card-st " + (ok ? "tee" : "exposed"), ok ? "attested" : "unverified");
+    st.title = (v.reasons || []).at(-1) || "";
+    const id = el("span", "att-card-id", short(x.uuid)); id.title = x.uuid;
+    row.append(st, el("span", "att-card-name", "NVSwitch"), id, el("span", "att-card-meta",
+      [v.claims && v.claims.bios && "BIOS " + v.claims.bios, (x.tnvl & 1) && (x.tnvl & 2) ? "TNVL locked" : x.tnvl >= 0 ? "TNVL off" : null].filter(Boolean).join(" · ")));
+    tbl.appendChild(row);
+  }
+  if (topo || sws.length) {
+    const row = el("div", "att-card");
+    const ok = fabricOk;
+    const st = el("span", "att-card-st " + (ok ? "tee" : "exposed"), ok ? "attested" : "unverified");
+    const why = topo ? (topo.reasons || []).at(-1) : "the switches attested, but no card reported its links";
+    row.append(st, el("span", "att-card-name", "NVLink fabric"), el("span", "att-card-id", ""), el("span", "att-card-meta", ok ? (sws.length ? sws.length + " switches, every link accounted for" : "no NVSwitch links") : "see below"));
+    st.title = why;
+    tbl.appendChild(row);
+  }
   gp.appendChild(tbl);
   const passedCards = cards.filter(okCard);
   gp.appendChild(how("how this was checked", [
-    "Each card attests on its own: the enclave CLI reads that card's SPDM measurement report over this page's nonce and checks its certificate chain to NVIDIA's Device Identity CA, the report's signature, and every measurement against NVIDIA's reference values for its driver and VBIOS (signed under NVIDIA's CoRIM root; both roots are pinned in the CLI). The panel turns TEE only when every card serving this mode passes" + (cards.length ? ` (${passedCards.length} of ${cards.length} here)` : "") + ". Not checked: certificate revocation (NVIDIA OCSP), and the links between cards (NVLink or NVSwitch attestation, for multi-GPU CC).",
+    "Each card attests on its own: the enclave CLI reads that card's SPDM measurement report over this page's nonce and checks its certificate chain to NVIDIA's Device Identity CA, the report's signature, and every measurement against NVIDIA's reference values for its driver and VBIOS (signed under NVIDIA's CoRIM root; both roots are pinned in the CLI). The host's NVSwitches attest the same way (NSCQ: each switch's report, chain and BIOS reference measurements, and locked trusted-NVLink mode), and the fabric check requires every card's NVLinks to end on exactly the attested switches and every switch to report exactly the attested cards. The panel turns TEE only when every card serving this mode" + (sws.length ? ", every switch and the fabric" : "") + " pass" + (cards.length ? ` (${passedCards.length} of ${cards.length} cards here${sws.length ? `, ${sws.filter(swOk).length} of ${sws.length} switches` : ""})` : "") + ". Not checked: certificate revocation (NVIDIA OCSP)." + (L.gpuAtt && L.gpuAtt.switchReason ? " NVSwitches: " + L.gpuAtt.switchReason + "." : ""),
     "A card without CC mode has no report: there the protection is the Shield masking, done by code inside the CPU-attested enclave, and the card's name, UUID and driver are the host's own statement (nvidia-smi).",
     ...cards.flatMap((c) => { const a = atts.get(c.uuid); return a && a.verdict && a.verdict.reasons ? [el("p", null, cardName(c) + " " + short(c.uuid) + ": " + a.verdict.status), list(a.verdict.reasons)] : []; }),
+    ...sws.flatMap((x) => x.verdict && x.verdict.reasons ? [el("p", null, "NVSwitch " + short(x.uuid) + ": " + x.verdict.status), list(x.verdict.reasons)] : []),
+    ...(topo ? [el("p", null, "NVLink fabric: " + topo.status), list(topo.reasons || [])] : []),
   ]));
   body.appendChild(gp);
 
