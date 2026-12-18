@@ -1849,6 +1849,9 @@ enum Tok {
         offsets: Vec<u32>,
         /// THINK_CLOSE_TEXT ids, precomputed while the enc session lives
         think_close: Vec<u32>,
+        /// ASSISTANT_OPEN_TEXT ids, the same: turn_ids_for needs them AFTER generation, when the session is gone
+        /// (asking then failed, so a finished answer never carried its ids and mm37's end parks went unused)
+        assistant_open: Vec<u32>,
     },
 }
 
@@ -1877,6 +1880,16 @@ impl Tok {
             Tok::Host { think_close, .. } => think_close.clone(),
         }
     }
+    /// the ids of the assistant opener the chat template writes ("<|im_start|>assistant\n")
+    fn assistant_open_ids(&self) -> Vec<u32> {
+        match self {
+            Tok::Local(t) => t
+                .encode(ASSISTANT_OPEN_TEXT, false)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default(),
+            Tok::Host { assistant_open, .. } => assistant_open.clone(),
+        }
+    }
     /// free the encode session's slot; prompt building is over
     fn drop_enc(&self) {
         if let Tok::Host { enc, .. } = self {
@@ -1892,22 +1905,24 @@ fn make_tok(cfg: &AppConfig, mode: &str, since: u128) -> Result<Tok, String> {
     if cfg.tokenizer == "host" {
         if let Some(&(target, _)) = targets_for(cfg, mode).first() {
             if let Ok(mut sess) = Session::open(cfg, target) {
-                let r = (|| -> Result<(Vec<u8>, Vec<u32>, Vec<u32>), String> {
+                let r = (|| -> Result<(Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>), String> {
                     let caps = sess.caps()?;
                     if !caps.host_tok {
                         return Err("host predates the tokenizer verbs".into());
                     }
                     let (pieces, offsets) = sess.vocab_pieces()?;
                     let think_close = sess.tokenize(THINK_CLOSE_TEXT)?;
-                    Ok((pieces, offsets, think_close))
+                    let assistant_open = sess.tokenize(ASSISTANT_OPEN_TEXT)?;
+                    Ok((pieces, offsets, think_close, assistant_open))
                 })();
-                if let Ok((pieces, offsets, think_close)) = r {
+                if let Ok((pieces, offsets, think_close, assistant_open)) = r {
                     let _ = init_note("tok_host", since);
                     return Ok(Tok::Host {
                         enc: std::cell::RefCell::new(Some(sess)),
                         pieces,
                         offsets,
                         think_close,
+                        assistant_open,
                     });
                 }
             }
@@ -4204,7 +4219,6 @@ fn generate_mtp(
                         if sess.mtp_accept(*op, ot).is_err() { keep_from = None; }
                     }
                     kept_rows = 0;
-                    alone = 0;
                     // `pending` is already in the answer (pushed at the top of the loop): it must be FED here, as the
                     // first batched step, before the loop goes round again - going round without it repeats the token
                     let (mut row, kept, shared) = sess.feed_keep(cfg, pending, true)?;
@@ -5035,6 +5049,9 @@ const MAX_TURN_IDS: usize = 65536;
 /// turn boundary, tool response or image pad rides in on them. Qwen-family
 /// vocabularies hold every added token at and above the lowest end-of-turn
 /// id (248044.. on the 0.8B and the 27B alike), so that id is the floor.
+/// the chatml assistant opener a prompt ends in (see turn_ids_for)
+const ASSISTANT_OPEN_TEXT: &str = "<|im_start|>assistant\n";
+
 fn valid_turn_ids(cfg: &AppConfig, tok: &Tok, ids: &[u32]) -> bool {
     let Some(&floor) = cfg.eos.iter().min() else { return false };
     if ids.is_empty() || ids.len() > MAX_TURN_IDS {
@@ -5052,7 +5069,7 @@ fn valid_turn_ids(cfg: &AppConfig, tok: &Tok, ids: &[u32]) -> bool {
 /// ended in (everything after the last "<|im_start|>assistant\n") and every
 /// token generated, without the stop token the template writes back itself.
 fn turn_ids_for(tok: &Tok, prompt: &[u32], generated: &[u32], eos: &[u32]) -> Option<Vec<u32>> {
-    let open = tok.encode_ids("<|im_start|>assistant\n", false).ok()?;
+    let open = tok.assistant_open_ids();
     if open.is_empty() || prompt.len() < open.len() {
         return None;
     }
