@@ -2464,6 +2464,10 @@ impl Session {
                  Tensor::new(&[1, pending.len() as u32], TensorType::I32, &pbytes)),
                 topk_input(),
                 timing_input(),
+                // mm31 opt-in: while another chat is generating on this engine the host may refuse the round
+                // ([mtp_shared]); generate_mtp then finishes on plain steps, which the host merges into one batch
+                // with the other chats' steps instead of taking the decode turn alone
+                ("shared_ok".to_string(), Tensor::new(&[1], TensorType::I32, &1i32.to_le_bytes())),
             ];
             // a round refused for pool room ran its observe before the
             // verify: it has landed, and must not be sent twice (pool_retry)
@@ -4031,6 +4035,10 @@ fn generate_mtp(
 
     let recent = out.recent(prompt_ids, p.sample.rep_window);
     let mut pending = pick_row(&mut t_logits, &recent, &p.sample, &mut rng);
+    // BATCHED: set once the host refused a round because another chat is generating on the same engine. A speculative
+    // round takes the decode turn alone, so beside other chats it costs everyone time; a plain step merges with theirs
+    // into one pass over the weights. The rest of this answer goes plain (the head stops being fed, so it is not resumed).
+    let mut batched = false;
     'outer: loop {
         if cfg.eos.contains(&pending) { break; }
         if out.generated.len() >= p.max_new { finish = "length"; break; }
@@ -4093,6 +4101,14 @@ fn generate_mtp(
             pending = pick_row(&mut rows[last], &recent, &p.sample, &mut rng);
             continue 'outer;
         }
+        // -- sharing the engine: one plain step, merged by the host with the other chats' steps
+        if batched {
+            let mut row = sess.feed(cfg, &[pending], true)?;
+            t_fed += 1;
+            let recent = out.recent(prompt_ids, p.sample.rep_window);
+            pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
+            continue 'outer;
+        }
         // -- the head proposes (0..=k tokens; an empty draft still verifies
         //    [pending] alone, which adopts as a plain step)
         let obs_now = pending_obs.take();
@@ -4111,6 +4127,17 @@ fn generate_mtp(
                 &[pending],
             ) {
                 Ok(v) => v,
+                // refused before anything ran: the observe it carried did not land, which no longer matters (the
+                // head is not used again this answer); this token goes in as the first plain, merged step
+                Err(e) if e.contains("[mtp_shared]") => {
+                    batched = true;
+                    let _ = status("another chat is generating: decoding together with it (batched) instead of drafting alone");
+                    let mut row = sess.feed(cfg, &[pending], true)?;
+                    t_fed += 1;
+                    let recent = out.recent(prompt_ids, p.sample.rep_window);
+                    pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
+                    continue 'outer;
+                }
                 Err(e) if e.contains("[mtp_obs_failed]") => {
                     // the observe failed BEFORE any decode ran, so the
                     // harvest rows are intact: land it explicitly
