@@ -1039,6 +1039,21 @@ fn pool_refused(e: &str) -> bool {
     e.contains(POOL_FULL_MARKER) || e.contains(MTP_HEAD_FULL)
 }
 
+/// Is this host error the MTP head losing step with its sequence - an observe
+/// asked for rows the last harvest does not hold (`verify_rows < n`, or a row
+/// the target's decode never produced)? Only the DRAFT head is out of step: the
+/// target's own cache is intact, every token so far was verified by it, and
+/// nothing about the answer is wrong. Measured 2026-12-18 on the plain 35B copy:
+/// under KV-pool pressure, answers that had stepped aside and resumed ended with
+/// `mtp observe failed (rc -1; harvested rows stale?)` 4 times in 16, each with
+/// correct text up to the error. A pool refusal (rc 1) is not this.
+fn mtp_desynced(e: &str) -> bool {
+    e.contains("harvested rows stale") && !pool_refused(e)
+}
+
+const MTP_DESYNC_STATUS: &str =
+    "the speculative draft head lost its place; continuing without it";
+
 /// What generate() narrates while it waits for pool room. Opens with
 /// BUSY_STATUS, so internal_status holds an internal pass (router verdict,
 /// title, vision question) to its own busy allowance here exactly as in the
@@ -1273,6 +1288,13 @@ mod pool_wait_tests {
             mtp observe failed (rc 1; harvested rows stale?)"));
         assert!(pool_refused("[mtp_obs_failed] fused observe failed (rc 1; harvested rows stale?)"));
         assert!(!pool_refused("mtp observe failed (rc -1; harvested rows stale?)"));
+        // ...and that one IS a draft-head desync, which the answer survives on
+        // plain decode; a refusal for room is not
+        assert!(mtp_desynced("gpu: mtp_accept: ErrorCode::RuntimeError: Failed while accessing backend: \
+                              mtp observe failed (rc -1; harvested rows stale?)"));
+        assert!(!mtp_desynced(REFUSED));
+        assert!(!mtp_desynced("[mtp_obs_failed] fused observe failed (rc 1; harvested rows stale?)"));
+        assert!(!mtp_desynced("[plain_gpu] the connection to the host's plain engine was lost"));
         assert!(!pool_refused("mtp observe failed (rc 12; harvested rows stale?)"));
         // the in-place retry stays pool-only: a failed observe did not land,
         // and retrying without it would desync the head
@@ -3504,9 +3526,21 @@ fn generate(
     // a long answer that steps aside more than once is not cut off for the
     // time it spent making progress in between
     let (mut since, mut reopens, mut grown) = (None::<u128>, 0u32, 0usize);
+    // the draft path this attempt uses: the configured one, until the MTP head
+    // desyncs (mtp_desynced), after which the answer finishes on plain decode
+    let plain = DraftPlan::Plain;
+    let mut draft = draft;
     loop {
         match generate_attempt(cfg, prompt, target, tname, p, draft, &mut ans, status) {
             Ok(s) => return Ok(s),
+            // resume exactly as after a step-aside (re-prefill, the answer so far
+            // fed behind it, the same Answer decoding on), without the head
+            Err(e) if mtp_desynced(&e) && !matches!(draft, DraftPlan::Plain) => {
+                draft = &plain;
+                if !status(MTP_DESYNC_STATUS) {
+                    return Err("client disconnected".into());
+                }
+            }
             Err(e) if pool_refused(&e) => {
                 POOL_STEP_ASIDES.with(|c| c.set(c.get() + 1));
                 if ans.out.generated.len() > grown {
