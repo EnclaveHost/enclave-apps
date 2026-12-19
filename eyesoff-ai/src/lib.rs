@@ -6655,7 +6655,7 @@ impl<'a> ToolLoop<'a> {
         };
         let (ok, text) = match refused {
             Some(t) => {
-                messages.push(ChatMsg::text("assistant", canonical_call(c)));
+                messages.push(ChatMsg::text("assistant", canonical_call(c, self.budget.format)));
                 messages.push(ChatMsg::text("user", tools::response_turn(&c.name, &t)));
                 (false, t)
             }
@@ -6663,7 +6663,7 @@ impl<'a> ToolLoop<'a> {
                 let was = self.prompt_tokens;
                 // the summary is the result, so it reads as text rather than
                 // as one escaped JSON string inside the call
-                let call = canonical_call(&tools::ToolCall {
+                let call = canonical_call_fmt(self.budget.format, &tools::ToolCall {
                     name: c.name.clone(),
                     args: serde_json::json!({ "summary": "(in the result below)" }),
                 });
@@ -6722,7 +6722,7 @@ impl<'a> ToolLoop<'a> {
         self.compact_told = true;
         self.held = Some(serde_json::json!({ "name": c.name, "arguments": c.args }).to_string());
         on_note("the context is nearly full; the model was asked to compact it before calling anything else");
-        messages.push(ChatMsg::text("assistant", canonical_call(c)));
+        messages.push(ChatMsg::text("assistant", canonical_call(c, self.budget.format)));
         messages.push(ChatMsg::text(
             "user",
             tools::response_turn(
@@ -6799,7 +6799,7 @@ impl<'a> ToolLoop<'a> {
         let was = self.prompt_tokens;
         let gone = self.replace_history(
             messages,
-            canonical_call(&tools::ToolCall {
+            canonical_call_fmt(self.budget.format, &tools::ToolCall {
                 name: tools::COMPACT_TOOL.to_string(),
                 args: serde_json::json!({ "summary": "(written by the app, in the result below)" }),
             }),
@@ -7224,7 +7224,9 @@ impl<'a> ToolLoop<'a> {
         on_result: &dyn Fn(&serde_json::Value),
         on_note: &dyn Fn(&str),
     ) -> bool {
-        let Some(c) = tools::parse_calls(text).into_iter().next() else {
+        // the loop's OWN registry, so a call that wrote only its arguments
+        // (`<function={"command": ..}`) can still be matched to its tool
+        let Some(c) = tools::parse_calls_for(text, self.tools()).into_iter().next() else {
             // No call parsed - but was one ATTEMPTED? Left alone it reaches
             // the user as raw JSON, which the next turn then copies back out
             // of history (seen live 2026-08-05: {"arguments":{"url":...}}
@@ -7244,24 +7246,7 @@ impl<'a> ToolLoop<'a> {
                     messages.push(ChatMsg::text("assistant", strip_think(text).trim().to_string()));
                     messages.push(ChatMsg::text(
                         "user",
-                        tools::response_turn(
-                            "tool_call",
-                            // The wrong shapes are NAMED, because this model does
-                            // not make one kind of mistake - it picks between
-                            // several. Telling it only what the right shape looks
-                            // like leaves it free to choose a different wrong one
-                            // on the retry, which is what the live traces show.
-                            "This call was NOT run: it could not be parsed. Write it as ONE \
-                             JSON object between <tool_call> and </tool_call>, with exactly \
-                             two top-level fields, \"name\" and \"arguments\", like this:\n\
-                             <tool_call>\n\
-                             {\"name\": \"web_search\", \"arguments\": {\"query\": \"what to \
-                             search for\"}}\n\
-                             </tool_call>\n\
-                             Do NOT write <function=name>. Do NOT put the name inside \
-                             \"arguments\". Do NOT send \"arguments\" as a quoted string; it \
-                             is an object. Always close the tag with </tool_call>. Rewrite \
-                             the call in exactly that shape, or answer in prose without one.",
+                        tools::response_turn("tool_call", tools::malformed_hint(self.budget.format)
                         ),
                     ));
                     return true;
@@ -7274,6 +7259,10 @@ impl<'a> ToolLoop<'a> {
             // is not yet
             return self.bounce_unverified(text, messages, on_note);
         };
+        // a call parsed: the malformed count is of drafts IN A ROW. Counted
+        // over the whole answer, three slips across a 30-call task ended it
+        // mid-investigation with no answer at all (2026-12-18, T1 / T2).
+        self.malformed_tries = 0;
         // Out of calls: say so once and let it write the answer. Saying it
         // twice is a loop, so the second offence ends the turn - refused, so
         // the legs deliver the reason rather than a visible fake call. Under
@@ -7287,7 +7276,7 @@ impl<'a> ToolLoop<'a> {
             }
             self.limit_told = true;
             on_note("the tool-call limit for one answer was reached; the model will finish with what it has");
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7309,7 +7298,7 @@ impl<'a> ToolLoop<'a> {
             }
             self.time_told = true;
             on_note("the time budget for one answer ran out; the model will finish with what it has");
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7329,7 +7318,7 @@ impl<'a> ToolLoop<'a> {
         // the identical call coming back runs, because the only thing this can
         // be wrong about is a model that genuinely meant the literal string.
         if let Some((arg, val)) = tools::stub_arg(&c.args) {
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, self.budget.format);
             if !self.stub_asked.iter().any(|k| k == &key) {
                 if self.stub_asked.len() >= STUB_RETRIES {
                     self.refused = Some(REFUSED_STUB);
@@ -7340,7 +7329,7 @@ impl<'a> ToolLoop<'a> {
                     "the model wrote a tool call with an argument it had not filled in; \
                      asking it what the call is actually for",
                 );
-                messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+                messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
                 messages.push(ChatMsg::text(
                     "user",
                     tools::response_turn(
@@ -7392,7 +7381,7 @@ impl<'a> ToolLoop<'a> {
             on_note(&format!(
                 "{max} tool calls in a row failed; the model will finish with what it has"
             ));
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7410,7 +7399,7 @@ impl<'a> ToolLoop<'a> {
         // many times in a row as it may be. Not run, and told so; a
         // different call is the way on, and resets the count. Asking for
         // this one yet again ends the answer.
-        let key = canonical_call(&c);
+        let key = canonical_call(&c, self.budget.format);
         let tracked = c.name != "wait" && c.name != tools::AGENT_TOOL;
         let max = self.budget.max_repeats;
         if tracked && max != 0 && self.repeats >= max && self.last_call.as_deref() == Some(key.as_str()) {
@@ -7423,7 +7412,7 @@ impl<'a> ToolLoop<'a> {
                 "the model asked for the same tool call a {} time in a row; it was not run",
                 ordinal(max + 1)
             ));
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7594,7 +7583,7 @@ impl<'a> ToolLoop<'a> {
         let text = format!("{text}{}", self.compact_note());
         // The model's own call goes back in as the assistant turn it was, so
         // the next pass sees what it asked for beside what came back.
-        messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+        messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
         let mut turn = ChatMsg::text("user", tools::response_turn(&c.name, &text));
         if let Some(b) = picture.filter(|_| shown) {
             turn.images.push(b);
@@ -7894,11 +7883,15 @@ impl CallGate {
 /// The call, rewritten in the trained form. The raw reply may carry a
 /// half-open tag (the stop string ate the closer) or a fence, and feeding that
 /// back would teach the model its own malformed output was acceptable.
-fn canonical_call(c: &tools::ToolCall) -> String {
-    format!(
-        "<tool_call>\n{}\n</tool_call>",
-        serde_json::json!({ "name": c.name, "arguments": c.args })
-    )
+/// A call as it goes back into the history: in the syntax the model was taught
+/// (tools::render_call). Writing the 35B's XML calls back as JSON is what
+/// taught it to mix the two (2026-12-18).
+fn canonical_call(c: &tools::ToolCall, fmt: tools::CallFormat) -> String {
+    tools::render_call(c, fmt)
+}
+
+fn canonical_call_fmt(fmt: tools::CallFormat, c: &tools::ToolCall) -> String {
+    tools::render_call(c, fmt)
 }
 
 // ------------------------------------------- client tools (the passthrough) --
@@ -7926,7 +7919,7 @@ fn fold_tool_history(messages: &mut Vec<ChatMsg>) {
                 if !content.is_empty() {
                     content.push('\n');
                 }
-                content.push_str(&canonical_call(&tools::ToolCall { name, args }));
+                content.push_str(&canonical_call(&tools::ToolCall { name, args }, tools::CallFormat::Hermes));
             }
             m.content = content;
             out.push(m);
@@ -13911,7 +13904,7 @@ mod tests {
             on_note: &dyn Fn(&str),
         ) {
             let c = tools::ToolCall { name: name.into(), args: serde_json::json!({ "n": n }) };
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, tools::CallFormat::Hermes);
             let r = tools::ToolResult {
                 text: text.into(), is_error, ms: 1, sources: Vec::new(), image: None, seen: None,
             };
@@ -14188,7 +14181,7 @@ mod tests {
         let mut msgs = vec![ChatMsg::text("user", "build it")];
         let run = |tl: &mut ToolLoop, msgs: &mut Vec<ChatMsg>, name: &str, i: u32, text: &str, is_error: bool| {
             let c = tools::ToolCall { name: name.into(), args: serde_json::json!({ "i": i }) };
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, tools::CallFormat::Hermes);
             let r = tools::ToolResult { text: text.into(), is_error, ms: 1, sources: Vec::new(), image: None, seen: None };
             assert!(tl.take_result(&c, &key, name != "wait", r, msgs, &|_| {}, &|_| {}));
         };
