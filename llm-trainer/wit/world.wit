@@ -1,0 +1,11 @@
+// llm-trainer: fine-tune a model from an attached volume, from a web page in a wasm component.
+// Exports the wasi:http handler (the page and its API). Training needs a GPU, which the guest does not have:
+// the app sends jobs over outgoing-handler to the host's trainer daemon (host/trainer_host.py), reached through
+// `enclave run --forward trainer:80=127.0.0.1:18800`. That is plain mode: the host sees the data and the weights.
+// WIT deps are vendored verbatim from eyesoff-ai (wasmtime v45, wasi@0.2.6) so guest and host agree.
+package enclave:llm-trainer;
+
+world llm-trainer {
+  import wasi:http/outgoing-handler@0.2.6;
+  export wasi:http/incoming-handler@0.2.6;
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=llm-trainer host daemon on 127.0.0.1:18800 (runs fine-tuning jobs on a card lent by the inference engine)
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 -I /home/steven/.cache/enclave-apps-llm-trainer/llm-trainer/host/trainer_host.py --config %h/.config/llm-trainer/host.json
+Restart=on-failure
+RestartSec=5
+MemoryMax=2G
+[Install]
+WantedBy=default.target

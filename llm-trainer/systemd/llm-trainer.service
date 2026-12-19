@@ -1,0 +1,14 @@
+[Unit]
+Description=llm-trainer local guest (the app's page and API; jobs go to llm-trainer-host)
+After=network-online.target llm-trainer-host.service
+Wants=network-online.target llm-trainer-host.service llm-trainer-connect.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/steven/.cache/enclave-apps-llm-trainer/llm-trainer/start.sh
+ExecStop=/usr/bin/node %h/.cache/enclave-local-run/cli/enclave.mjs local stop llm-trainer
+WorkingDirectory=%h/.cache/enclave-local-run
+TimeoutStartSec=10min
+MemoryMax=2G
+[Install]
+WantedBy=default.target

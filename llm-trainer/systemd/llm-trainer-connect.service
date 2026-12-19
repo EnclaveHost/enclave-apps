@@ -1,0 +1,12 @@
+[Unit]
+Description=llm-trainer attested proxy on 127.0.0.1:8310
+After=llm-trainer.service
+PartOf=llm-trainer.service
+[Service]
+ExecStart=/usr/bin/node cli/enclave.mjs local connect llm-trainer --listen 8310
+WorkingDirectory=%h/.cache/enclave-local-run
+Restart=always
+RestartSec=5
+MemoryMax=1G
+[Install]
+WantedBy=default.target

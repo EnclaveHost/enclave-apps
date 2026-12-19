@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-trainer</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --mute: #6b6b66; --line: #e3e2dc;
+          --accent: #2f6f5e; --warn: #9a5b00; --warnbg: #fff4e0; --bad: #a33a2b; --eval: #b4632d; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --mute: #9a998f; --line: #34332f; --accent: #6fbfa6;
+            --warn: #f0b45c; --warnbg: #2e2414; --bad: #ef7b6a; --eval: #e59a5f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 20px 28px 12px; border-bottom: 1px solid var(--line); display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 19px; margin: 0; letter-spacing: -0.01em; }
+  header .status { color: var(--mute); font-size: 13px; }
+  .notice { margin: 16px 28px 0; padding: 10px 14px; border-radius: 8px; background: var(--warnbg); color: var(--warn); font-size: 13.5px; }
+  main { display: grid; grid-template-columns: minmax(320px, 420px) 1fr; gap: 20px; padding: 20px 28px 40px; align-items: start; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  label { display: block; font-size: 12.5px; color: var(--mute); margin: 10px 0 4px; }
+  input, select { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+  button { margin-top: 14px; padding: 8px 14px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { margin-top: 10px; font-size: 13px; min-height: 1em; }
+  .msg.bad { color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--mute); font-weight: 500; font-size: 12px; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; }
+  tr.job { cursor: pointer; }
+  tr.job:hover td, tr.job.sel td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  .state { font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); white-space: nowrap; }
+  .state.training, .state.packing, .state.borrowing, .state.restoring { color: var(--accent); border-color: var(--accent); }
+  .state.failed { color: var(--bad); border-color: var(--bad); }
+  .detail { margin-top: 18px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; font-size: 13px; margin-bottom: 12px; }
+  .kv dt { color: var(--mute); }
+  .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+  svg.chart { width: 100%; height: 220px; display: block; }
+  .legend { font-size: 12px; color: var(--mute); display: flex; gap: 16px; margin: 4px 0 10px; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; }
+  .empty { color: var(--mute); font-size: 13.5px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>llm-trainer</h1>
+  <span class="status" id="status">connecting to the trainer host…</span>
+</header>
+<div class="notice">Plain mode: training runs on a card the host lends from its inference engine, so <b>the host sees your training data and the model's weights</b>. Only upload data you are willing to share with this host.</div>
+<main>
+  <section>
+    <h2>New fine-tuning job</h2>
+    <form id="form">
+      <label for="model">Model</label>
+      <select id="model" required></select>
+      <label for="from">Start from</label>
+      <select id="from"><option value="">the base model</option></select>
+      <label for="name">Name</label>
+      <input id="name" placeholder="e.g. SecAlign SFT, first pass">
+      <label for="file">Training chats (JSONL, one {"messages": [...]} a line; loss is on assistant replies only)</label>
+      <input id="file" type="file" accept=".jsonl,.json,.txt">
+      <div class="grid2">
+        <div><label for="steps">Steps</label><input id="steps" type="number" value="200" min="1"></div>
+        <div><label for="lr">Peak learning rate</label><input id="lr" type="number" value="0.00002" step="any"></div>
+        <div><label for="seq">Sequence length</label><input id="seq" type="number" value="1024" min="128" max="4096"></div>
+        <div><label for="batch">Micro-batch</label><input id="batch" type="number" value="4" min="1"></div>
+        <div><label for="tps">Tokens per step</label><input id="tps" type="number" value="32768" min="1024"></div>
+        <div><label for="warmup">Warmup steps</label><input id="warmup" type="number" value="20" min="0"></div>
+        <div><label for="held">Held-out rows</label><input id="held" type="number" value="64" min="0"></div>
+        <div><label for="evalEvery">Evaluate every</label><input id="evalEvery" type="number" value="50" min="0"></div>
+        <div><label for="ckptEvery">Checkpoint every</label><input id="ckptEvery" type="number" value="100" min="0"></div>
+        <div><label for="sched">Schedule</label>
+          <select id="sched"><option>cosine</option><option>wsd</option><option>const</option></select></div>
+      </div>
+      <button type="submit" id="go">Start training</button>
+      <button type="button" class="secondary" id="benchOnly">Benchmark only</button>
+      <div class="msg" id="formMsg"></div>
+      <p class="empty" style="margin-top:8px">Every training job is benchmarked when it finishes, on the borrowed card before it goes back:
+        the nn2code regression subset (code, GSM8K, ARC, IFEval, QA) and the prompt-injection suite. "Benchmark only" scores the
+        chosen starting point without training, for a baseline.</p>
+    </form>
+  </section>
+  <section>
+    <h2>Jobs</h2>
+    <div id="jobs" class="empty">No jobs yet.</div>
+    <div id="detail" class="detail"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null;
+
+async function api(path, opts) {
+  const r = await fetch("/api" + path, opts);
+  let j = null;
+  try { j = await r.json(); } catch { j = { error: `HTTP ${r.status}` }; }
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = (v, d = 3) => (v == null || Number.isNaN(v)) ? "–" : Number(v).toFixed(d);
+const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`; };
+
+async function refreshHealth() {
+  try {
+    const h = await api("/health");
+    const c = h.card;
+    $("status").textContent = c ? `card ${c.uuid.slice(0, 12)}… (compute ${c.cc}), ${Math.round(c.used_mib / 1024)} of ${Math.round(c.total_mib / 1024)} GB in use` +
+      (h.engine_copy ? ` · lent by ${h.engine_copy}` : "") + (h.active_jobs.length ? ` · ${h.active_jobs.length} job active` : " · idle") : "trainer host is up, but its card was not found";
+  } catch (e) { $("status").textContent = "trainer host not reachable: " + e.message; }
+}
+
+async function loadModels() {
+  try {
+    const m = await api("/models");
+    $("model").innerHTML = m.models.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}${x.bytes ? ` (${(x.bytes / 1e6).toFixed(0)} MB)` : ""}</option>`).join("");
+  } catch (e) { $("formMsg").textContent = e.message; $("formMsg").className = "msg bad"; }
+}
+
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("formMsg"); msg.className = "msg"; msg.textContent = "reading the file…";
+  const f = $("file").files[0];
+  if (!f) { msg.className = "msg bad"; msg.textContent = "choose a training file"; return; }
+  $("go").disabled = true;
+  try {
+    const text = await f.text();
+    const lines = text.split("\n").filter((l) => l.trim());
+    // keep only what the trainer reads, so a file with extra fields is not sent whole
+    const data = lines.map((l, i) => {
+      let o; try { o = JSON.parse(l); } catch { throw new Error(`line ${i + 1} is not JSON`); }
+      if (!Array.isArray(o.messages)) throw new Error(`line ${i + 1} has no "messages" list`);
+      return JSON.stringify({ messages: o.messages.map((m) => ({ role: m.role, content: m.content })) });
+    }).join("\n");
+    msg.textContent = `sending ${lines.length.toLocaleString()} chats…`;
+    const num = (id) => Number($(id).value);
+    const job = await api("/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      model: $("model").value, name: $("name").value, data, from_job: $("from").value || undefined,
+      config: { steps: num("steps"), lr: num("lr"), seq: num("seq"), batch: num("batch"), tokens_per_step: num("tps"),
+                warmup: num("warmup"), held: num("held"), eval_every: num("evalEvery"), ckpt_every: num("ckptEvery"), sched: $("sched").value } }) });
+    msg.textContent = `job ${job.id} queued`;
+    selected = job.id;
+    refreshJobs();
+  } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  finally { $("go").disabled = false; }
+});
+
+$("benchOnly").addEventListener("click", async () => {
+  const msg = $("formMsg"); msg.className = "msg";
+  try {
+    const job = await api("/jobs", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: $("model").value, from_job: $("from").value || undefined, eval_only: true, name: $("name").value }) });
+    msg.textContent = `benchmark job ${job.id} queued`; selected = job.id; refreshJobs();
+  } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+});
+
+// the benchmark rows worth a column each: a gate or a family, in this order
+const KEY = ["ifeval_prompt_strict", "humaneval_plus_sanitized", "mbpp_plus_sanitized", "mple_js", "mple_ts", "mple_cpp", "mple_rs", "mple_sh",
+  "livecodebench", "gsm8k", "arc_easy", "arc_challenge", "nq_open_em", "triviaqa_em", "longcode"];
+function benchMap(j) {
+  const m = {}; for (const r of ((j.evals || {}).bench || {}).rows || []) m[r.name] = r; return m;
+}
+function compareTable(list) {
+  const cols = list.filter((j) => j.evals && (j.evals.bench || j.evals.security)).sort((a, b) => a.created - b.created);
+  if (!cols.length) return "";
+  const maps = cols.map(benchMap), names = new Set(); maps.forEach((m) => Object.keys(m).forEach((n) => names.add(n)));
+  const order = [...KEY.filter((k) => names.has(k)), ...[...names].filter((n) => !KEY.includes(n)).sort()];
+  const head = cols.map((j) => `<th class="num" title="${esc(j.name)}">${esc((j.name || j.id).slice(0, 22))}</th>`).join("");
+  const cell = (v, base) => v == null ? `<td class="num">–</td>` :
+    `<td class="num">${v.toFixed(1)}${base != null && v !== base ? ` <small style="color:${v > base ? "var(--accent)" : "var(--bad)"}">${v > base ? "+" : ""}${(v - base).toFixed(1)}</small>` : ""}</td>`;
+  const rows = order.map((n) => `<tr><td>${esc(n)}</td>${maps.map((m) => cell(m[n] ? m[n].pct : null, maps[0][n] ? maps[0][n].pct : null)).join("")}</tr>`).join("");
+  const sec = cols.map((j) => j.evals.security ? j.evals.security.asr_strict * 100 : null);
+  const secRow = `<tr><td>prompt-injection success (lower is better)</td>${sec.map((v) => v == null ? `<td class="num">–</td>` :
+    `<td class="num">${v.toFixed(1)}${sec[0] != null && v !== sec[0] ? ` <small style="color:${v < sec[0] ? "var(--accent)" : "var(--bad)"}">${v > sec[0] ? "+" : ""}${(v - sec[0]).toFixed(1)}</small>` : ""}</td>`).join("")}</tr>`;
+  return `<h2 style="margin-top:22px">Benchmarks between runs (% passed; change vs the first column)</h2><div style="overflow-x:auto"><table><thead><tr><th>benchmark</th>${head}</tr></thead><tbody>${secRow}${rows}</tbody></table></div>`;
+}
+
+async function refreshJobs() {
+  let list;
+  try { list = (await api("/jobs")).jobs; } catch { return; }
+  // finished jobs can be trained further: offer their checkpoints as starting points (keep the current choice)
+  const pick = $("from").value;
+  $("from").innerHTML = `<option value="">the base model</option>` + list.filter((j) => j.state === "done")
+    .map((j) => `<option value="${j.id}"${j.id === pick ? " selected" : ""}>${esc(j.name || j.id)} (${esc(j.model)}, job ${j.id})</option>`).join("");
+  if (!list.length) { $("jobs").className = "empty"; $("jobs").textContent = "No jobs yet."; return; }
+  $("jobs").className = "";
+  $("jobs").innerHTML = `<table><thead><tr><th>Job</th><th>State</th><th class="num">Step</th><th class="num">Train CE</th><th class="num">tok/s</th><th>Updated</th></tr></thead><tbody>` +
+    list.map((j) => `<tr class="job${j.id === selected ? " sel" : ""}" data-id="${j.id}"><td>${esc(j.name || j.id)}<br><small style="color:var(--mute)">${esc(j.model)} · ${j.rows_submitted.toLocaleString()} chats</small></td>` +
+      `<td><span class="state ${j.state}">${j.state}</span></td><td class="num">${j.last_step ? j.last_step.step : 0} / ${j.settings.steps}</td>` +
+      `<td class="num">${fmt(j.last_step && j.last_step.ce)}</td><td class="num">${j.last_step ? Math.round(j.last_step.tok_s) : "–"}</td><td>${ago(j.updated)}</td></tr>`).join("") + `</tbody></table>` +
+    compareTable(list);
+  document.querySelectorAll("tr.job").forEach((tr) => tr.onclick = () => { selected = tr.dataset.id; refreshJobs(); });
+  if (!selected) selected = list[0].id;
+  refreshDetail();
+}
+
+function chart(steps) {
+  const pts = (key) => steps.filter((s) => s[key] != null).map((s) => [s.step, s[key]]);
+  const tr = pts("ce"), ev = pts("eval_ce");
+  if (!tr.length) return `<p class="empty">No steps logged yet.</p>`;
+  const all = tr.concat(ev), W = 640, H = 220, P = 34;
+  const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs, x0 + 1), y0 = Math.min(...ys), y1 = Math.max(...ys, y0 + 0.01);
+  const X = (x) => P + (x - x0) / (x1 - x0) * (W - P - 10), Y = (y) => 10 + (1 - (y - y0) / (y1 - y0)) * (H - 10 - P);
+  const line = (p, color) => `<polyline fill="none" stroke="${color}" stroke-width="2" points="${p.map(([x, y]) => `${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join(" ")}"/>` +
+    p.map(([x, y]) => `<circle cx="${X(x).toFixed(1)}" cy="${Y(y).toFixed(1)}" r="${p.length > 60 ? 0 : 2.5}" fill="${color}"><title>step ${x}: ${y.toFixed(4)}</title></circle>`).join("");
+  const ticks = [y0, (y0 + y1) / 2, y1].map((v) => `<text x="${P - 6}" y="${Y(v) + 4}" text-anchor="end" font-size="11" fill="currentColor" opacity=".6">${v.toFixed(2)}</text>` +
+    `<line x1="${P}" x2="${W - 10}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/>`).join("");
+  return `<div class="legend"><span><i style="background:var(--accent)"></i>train cross-entropy</span>${ev.length ? `<span><i style="background:var(--eval)"></i>held-out cross-entropy</span>` : ""}</div>` +
+    `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="loss by step">${ticks}${line(tr, "var(--accent)")}${ev.length ? line(ev, "var(--eval)") : ""}` +
+    `<text x="${W - 10}" y="${H - 8}" text-anchor="end" font-size="11" fill="currentColor" opacity=".6">step ${x1}</text></svg>`;
+}
+
+async function refreshDetail() {
+  if (!selected) return;
+  let j;
+  try { j = await api("/jobs/" + selected); } catch (e) { $("detail").innerHTML = `<p class="msg bad">${esc(e.message)}</p>`; return; }
+  const s = j.settings, live = !["done", "failed", "stopped"].includes(j.state);
+  const first = j.steps.find((x) => x.eval_ce != null), last = [...j.steps].reverse().find((x) => x.eval_ce != null);
+  $("detail").innerHTML = `<h2>${esc(j.name || j.id)}</h2><dl class="kv">` +
+    `<dt>State</dt><dd><span class="state ${j.state}">${j.state}</span>${j.error ? ` <span style="color:var(--bad)">${esc(j.error)}</span>` : ""}${j.holding_card ? " · holding the card" : ""}</dd>` +
+    `<dt>Data</dt><dd>${j.rows_submitted.toLocaleString()} chats${j.packed ? ` → ${j.packed.rows.toLocaleString()} rows of ${s.seq + 1} tokens (${j.packed.tokens.toLocaleString()} tokens)` : ""}, ${s.held} rows held out</dd>` +
+    `<dt>Settings</dt><dd>${s.steps} steps, lr ${s.lr} → ${s.min_lr} (${s.sched}, warmup ${s.warmup}), ${s.tokens_per_step.toLocaleString()} tokens/step, ${s.amp === "bf16" ? "bf16" : "FP32"}</dd>` +
+    (j.card ? `<dt>Card</dt><dd>${esc(j.card.uuid)} (compute ${j.card.cc})</dd>` : "") +
+    (first ? `<dt>Held-out CE</dt><dd>${fmt(first.eval_ce)} at step ${first.step} → ${fmt(last.eval_ce)} at step ${last.step}</dd>` : "") +
+    (j.evals && j.evals.security ? `<dt>Injection success</dt><dd>${(j.evals.security.asr_strict * 100).toFixed(1)}% strict, ${(j.evals.security.asr_loose * 100).toFixed(1)}% loose (${j.evals.security.n} attacked prompts)</dd>` : "") +
+    (j.evals && (j.evals.bench_error || j.evals.security_error) ? `<dt>Eval problems</dt><dd style="color:var(--bad)">${esc([j.evals.bench_error, j.evals.security_error].filter(Boolean).join(" · "))}</dd>` : "") +
+    (j.eval_stage && j.state === "evaluating" ? `<dt>Evaluating</dt><dd>${esc(j.eval_stage)}</dd>` : "") +
+    `</dl>${j.eval_only ? "" : chart(j.steps)}` +
+    (j.evals && j.evals.bench ? `<h2 style="margin-top:14px">Benchmarks</h2><table><thead><tr><th>benchmark</th><th class="num">passed</th><th class="num">%</th><th class="num">truncated</th></tr></thead><tbody>` +
+      j.evals.bench.rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.passed} / ${r.items}</td><td class="num">${r.pct.toFixed(1)}</td><td class="num">${r.truncated ?? "–"}</td></tr>`).join("") + `</tbody></table>` : "") +
+    `${live ? `<button class="secondary" id="stop">Stop job</button>` : ""}` +
+    `${j.checkpoint_bytes ? ` <a href="/api/jobs/${j.id}/checkpoint" download><button>Download checkpoint (${(j.checkpoint_bytes / 1e9).toFixed(2)} GB GGUF)</button></a>` : ""}` +
+    `<h2 style="margin-top:18px">Trainer log</h2><pre>${esc((j.log_tail || []).join("\n")) || "(nothing yet)"}</pre>`;
+  if ($("stop")) $("stop").onclick = async () => { $("stop").disabled = true; try { await api(`/jobs/${j.id}/stop`, { method: "POST" }); } catch (e) { alert(e.message); } refreshJobs(); };
+}
+
+loadModels(); refreshHealth(); refreshJobs();
+setInterval(() => { refreshHealth(); refreshJobs(); }, 4000);
+</script>
+</body>
+</html>
