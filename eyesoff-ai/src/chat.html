@@ -7189,11 +7189,14 @@ function switchesForWarm() {
   if (anyToolsOn() && state.loopOn) o.loop = true;
   return o;
 }
+// The groups switched ON, named: `{"on": [...]}` offers exactly those (lib.rs group_on). `{"off": [...]}` would leave
+// every unnamed group at the deployment's default, so a group whose default is off (the machine tool) stayed off
+// however its switch was set.
 function toolsField() {
   const gs = toolGroups();
   if (!gs.length) return undefined;
-  const off = gs.filter((g) => !groupOn(g.name)).map((g) => g.name);
-  return off.length === gs.length ? false : { off };
+  const on = gs.filter((g) => groupOn(g.name)).map((g) => g.name);
+  return on.length ? { on } : false;
 }
 // the three older fields the rest of the page still reads, derived
 function syncGroups() {
