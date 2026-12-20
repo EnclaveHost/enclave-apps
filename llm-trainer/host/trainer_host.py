@@ -423,16 +423,26 @@ def run_job(job):
             if s["held"] and os.path.exists(os.path.join(d, "eval.bin")) and s["eval_every"]:
                 train += ["--eval-data", os.path.join(d, "eval.bin"), "--eval-every", str(s["eval_every"])]
             set_state(job, "training", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=unit)
-            sh(["systemctl", "--user", "stop", unit])
-            sh(["systemd-run", "--user", f"--unit={unit}", "--collect", "-q", "-p", f"MemoryMax={CFG['limits']['mem_gb']}G",
-                "-p", "MemorySwapMax=0", "-p", f"StandardOutput=file:{os.path.join(d, 'train.log')}",
-                "-p", f"StandardError=file:{os.path.join(d, 'train.log')}", "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
-                "-E", "PYTHONUNBUFFERED=1", "--working-directory", d, *train], check=True)
-            while unit_active(unit):
-                if job.get("stop"):
-                    sh(["systemctl", "--user", "stop", unit], timeout=120)
-                    raise InterruptedError()
-                time.sleep(2)
+            # A CUDA start can fail transiently with "CUDA-capable device(s) is/are busy or unavailable" (seen 2026-12-20
+            # with an MPS server on the host's cards; the next job a minute later started cleanly): try again, twice,
+            # but only when the trainer died that way before its first step.
+            for attempt in range(3):
+                sh(["systemctl", "--user", "stop", unit])
+                sh(["systemd-run", "--user", f"--unit={unit}", "--collect", "-q", "-p", f"MemoryMax={CFG['limits']['mem_gb']}G",
+                    "-p", "MemorySwapMax=0", "-p", f"StandardOutput=file:{os.path.join(d, 'train.log')}",
+                    "-p", f"StandardError=file:{os.path.join(d, 'train.log')}", "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
+                    "-E", "PYTHONUNBUFFERED=1", "--working-directory", d, *train], check=True)
+                while unit_active(unit):
+                    if job.get("stop"):
+                        sh(["systemctl", "--user", "stop", unit], timeout=120)
+                        raise InterruptedError()
+                    time.sleep(2)
+                tl = "\n".join(tail(os.path.join(d, "train.log"), 200))
+                if "busy or unavailable" in tl and not job.get("steps"):
+                    log(f"job {job['id']}: the card was busy or unavailable at start (try {attempt + 1}); trying again in 30 s")
+                    time.sleep(30)
+                    continue
+                break
             ok = os.path.exists(os.path.join(out, "ckpt", "student.gguf")) and "final student GGUF" in "\n".join(tail(os.path.join(d, "train.log"), 200))
             if not ok:
                 raise RuntimeError("training exited without a final checkpoint: " + ((tail(os.path.join(d, "train.log"), 3) or ["no log"])[-1])[-300:])
