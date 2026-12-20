@@ -142,6 +142,9 @@ def settings(cfg, cc):
         # up to 8192 with grad_ckpt (activation checkpointing): long programs need their whole length in one row
         "seq": clamp(c.get("seq", 1024), 128, 8192, int),
         "grad_ckpt": bool(c.get("grad_ckpt", False)),
+        # unlikelihood rows (the model's own loops; agFT --ul-data): a file NAME inside work_dir/ul, never a path
+        "ul_rows": (c.get("ul_rows") if isinstance(c.get("ul_rows"), str) and re.fullmatch(r"[A-Za-z0-9._-]+\.bin", c.get("ul_rows") or "") else None),
+        "ul_weight": clamp(c.get("ul_weight", 0.0), 0.0, 5.0, float),
         "tokens_per_step": clamp(c.get("tokens_per_step", 32768), 1024, 1 << 21, int),
         "wd": clamp(c.get("wd", 0.0), 0.0, 1.0, float),
         "clip": clamp(c.get("clip", 1.0), 0.0, 100.0, float),
@@ -417,6 +420,8 @@ def run_job(job):
                      "--device", "cuda", "--amp", s["amp"], "--steps", str(s["steps"]), "--batch", str(s["batch"]),
                      "--seq", str(s["seq"]), "--tokens-per-step", str(s["tokens_per_step"]), "--lr", str(s["lr"]),
                      *(["--grad-ckpt"] if s.get("grad_ckpt") else []),
+                     *(["--ul-data", os.path.join(CFG["work_dir"], "ul", s["ul_rows"]), "--ul-weight", str(s["ul_weight"])]
+                       if s.get("ul_rows") and s.get("ul_weight", 0) > 0 and os.path.exists(os.path.join(CFG["work_dir"], "ul", s["ul_rows"])) else []),
                      "--min-lr", str(s["min_lr"]), "--warmup", str(s["warmup"]), "--sched", s["sched"], "--wd", str(s["wd"]),
                      "--clip", str(s["clip"]), "--seed", str(s["seed"]), "--ckpt-every", str(s["ckpt_every"] or s["steps"]),
                      "--out", out]
