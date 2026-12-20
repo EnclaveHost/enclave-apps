@@ -3347,6 +3347,15 @@ const groupOpen = new WeakSet();
 // the answer after the result is a NEW generation, not this text again, so
 // dropping it (as the reply buffer's reset used to) loses it for good.
 // Nothing but tags and whitespace = nothing to keep.
+// A short line under a reply that the engine ended for a reason other than finishing: the loop guard (the model
+// started repeating itself) or the length budget. finish_reason "stop" (the model ended) and the rest say nothing.
+function stopReasonNote(meta) {
+  const why = meta && meta.finish_reason;
+  if (why === "repetition") return "Stopped: the model started repeating itself.";
+  if (why === "length") return "Stopped: the reply reached its length limit" + (meta.tokens ? " (" + meta.tokens + " tokens)." : ".");
+  return null;
+}
+
 function leadIn(text) {
   if (!text) return undefined;
   const i = text.lastIndexOf("<tool_call>");
@@ -5290,6 +5299,10 @@ async function run(chat) {
     if (!sawDone) throw new Error("The stream ended before the response finished. The instance likely restarted. Try again.");
     for (const a of agents || []) keepLastPicture(a.tools);
     chat.messages.push({ role: "assistant", content: reply, meta, sources, image: genImage, tools: keepLastPicture(toolCalls), agents });
+    // why a reply stopped short, when the engine says: a loop-guard stop otherwise reads as a random cut-off
+    // (notices are shown, never sent back to the model: buildPayload keeps user/assistant turns only)
+    const stopNote = stopReasonNote(meta);
+    if (stopNote) chat.messages.push({ role: "notice", content: stopNote });
     finished = true;
   } catch (e) {
     const err = (ctl.signal.aborted && ctl.signal.reason) || e;
