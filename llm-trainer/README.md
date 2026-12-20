@@ -24,7 +24,8 @@ browser ──https (attested, key-pinned: enclave local connect, 127.0.0.1:8310
 **Plain mode.** The host sees the training data and the weights. The page says so before anything is sent. The guest
 has no GPU, so this is the same trade-off as eyesoff-ai with Shield off.
 
-**The borrowed card.** On warden-host this is V100 0 (`GPU-1397d8cd…`), which normally runs eyesoff-ai's plain copy 1.
+**The borrowed card.** On warden-host this is the Tesla PG500-216 (`GPU-1397d8cd…`, nvidia-smi index 1, Vulkan2), which
+normally runs eyesoff-ai's plain copy 1. Name cards by UUID: nvidia-smi, CUDA (PCI order) and Vulkan number them differently.
 While a job runs, the engine keeps serving: with Shield on nothing changes, and with Shield off plain copy 2 and the
 RTX 3070 Ti overflow copy serve (the guest skips a copy that does not answer). The card is given back after every
 job, whether it finished, failed or was stopped. A daemon that restarts mid-job gives the card back first. "Given
@@ -74,7 +75,7 @@ the job and one line per model goes into `work_dir/table.tsv`. The page shows th
 "eval": {
   "regress": "/vm/nn2code/spill/agFT/bin/fastscreen_battery.sh",
   "regress_root": "/home/steven/Projects/nn2code",
-  "regress_env": { "GPU": "0", "REGRESS_SET": "subset", "LLAMA_SERVER": "/vm/nn2code/llama-build-new-vk/bin/llama-server" },
+  "regress_env": { "GPU": "1", "REGRESS_SET": "subset", "LLAMA_SERVER": "/vm/nn2code/llama-build-new-vk/bin/llama-server" },
   "security": "/mnt/usb/nn2code/datasets/meta/SecAlign-qwen4-regen/_scripts/eval_security.py",
   "server": "/vm/nn2code/llama-build-new-cuda2/bin/llama-server"
 }
@@ -84,11 +85,17 @@ the job and one line per model goes into `work_dir/table.tsv`. The page shows th
   needs a llama.cpp build that knows `qwen4exp`. The `llama-build-v100-vk` build dies with SIGFPE on run27, so
   `LLAMA_SERVER` points at `llama-build-new-vk`. `tools/regress/run_vk2.sh` hard-codes the old build; the agFT copy
   reads `LLAMA_SERVER`.
+- `GPU` is the harness's card number: Vulkan(GPU+1) and CUDA index GPU in PCI order. On warden-host `1` is the lent card;
+  `0` is the V100-PCIE that serves eyesoff (the first benchmarks ran there by mistake).
 - `security` is the SecAlign held-out prompt-injection suite. It reports the attack success rate, strict and loose.
 - The daemon reads `eval` again for every run, so changing it needs no restart.
 
 **Daemon restarts.** A job that never got the card (queued or packing) is queued again. A job that was giving the
 card back is marked done. A job that was training or benchmarking fails, after the card is given back.
+
+**Long rows.** `seq` goes up to 8192 with `"grad_ckpt": true` (activation checkpointing), so a long program trains as
+one row. On the PG500 in FP32 that used 14.9 GB at about 2,200 tokens/s, against about 4,670 at seq 1024. Held-out
+chats that fill less than one row (32 short chats at 8192) leave the job without a held-out curve instead of failing it.
 
 ## API (passed through to the daemon)
 
@@ -97,7 +104,7 @@ card back is marked done. A job that was training or benchmarking fails, after t
 | GET | `/api/health` | card, compute capability and memory; the engine copy that lends it; active jobs |
 | GET | `/api/models` | the models a job may start from |
 | GET | `/api/jobs` | all jobs, newest first |
-| POST | `/api/jobs` | `{"model", "name", "data": "<JSONL>", "config": {steps, lr, min_lr, warmup, sched, batch, seq, tokens_per_step, held, eval_every, ckpt_every, wd, clip, seed}}` |
+| POST | `/api/jobs` | `{"model", "name", "data": "<JSONL>", "config": {steps, lr, min_lr, warmup, sched, batch, seq, grad_ckpt, tokens_per_step, held, eval_every, ckpt_every, wd, clip, seed}}` |
 | GET | `/api/jobs/<id>` | state, settings, every logged step (train and held-out cross-entropy, lr, tok/s), log tail |
 | POST | `/api/jobs/<id>/stop` | stop a queued or running job (the card is still given back) |
 | GET | `/api/jobs/<id>/checkpoint` | the trained GGUF, streamed through the guest |

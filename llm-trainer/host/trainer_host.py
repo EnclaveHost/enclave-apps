@@ -139,7 +139,9 @@ def settings(cfg, cc):
         "warmup": clamp(c.get("warmup", 20), 0, 10000, int),
         "sched": c.get("sched", "cosine") if c.get("sched", "cosine") in ("cosine", "wsd", "const") else "cosine",
         "batch": clamp(c.get("batch", 4), 1, 64, int),
-        "seq": clamp(c.get("seq", 1024), 128, 4096, int),
+        # up to 8192 with grad_ckpt (activation checkpointing): long programs need their whole length in one row
+        "seq": clamp(c.get("seq", 1024), 128, 8192, int),
+        "grad_ckpt": bool(c.get("grad_ckpt", False)),
         "tokens_per_step": clamp(c.get("tokens_per_step", 32768), 1024, 1 << 21, int),
         "wd": clamp(c.get("wd", 0.0), 0.0, 1.0, float),
         "clip": clamp(c.get("clip", 1.0), 0.0, 100.0, float),
@@ -390,6 +392,12 @@ def run_job(job):
             m = re.search(r"rows\.bin: (\d+) documents, (\d+) tokens -> (\d+) rows", r.stderr)
             if m:
                 job["packed"] = {"documents": int(m.group(1)), "tokens": int(m.group(2)), "rows": int(m.group(3))}
+            # held-out chats shorter than one row pack into 0 rows (32 short chats at seq 8192), and the trainer's
+            # evaluate() then divides by zero: train without the held-out curve instead of failing the job
+            h = re.search(r"eval\.bin: \d+ documents, \d+ tokens -> (\d+) rows", r.stderr)
+            if s["held"] and h and int(h.group(1)) == 0:
+                os.remove(os.path.join(d, "eval.bin"))
+                job["held_note"] = f"the {s['held']} held-out chats fill less than one row of {s['seq']} tokens; no held-out curve"
         if job.get("stop"):
             raise InterruptedError()
         # 2. borrow the card
@@ -408,6 +416,7 @@ def run_job(job):
                      "--data", os.path.join(d, "rows.bin"), "--w-kl", "0", "--w-ce", "1", "--reply-only", "1",
                      "--device", "cuda", "--amp", s["amp"], "--steps", str(s["steps"]), "--batch", str(s["batch"]),
                      "--seq", str(s["seq"]), "--tokens-per-step", str(s["tokens_per_step"]), "--lr", str(s["lr"]),
+                     *(["--grad-ckpt"] if s.get("grad_ckpt") else []),
                      "--min-lr", str(s["min_lr"]), "--warmup", str(s["warmup"]), "--sched", s["sched"], "--wd", str(s["wd"]),
                      "--clip", str(s["clip"]), "--seed", str(s["seed"]), "--ckpt-every", str(s["ckpt_every"] or s["steps"]),
                      "--out", out]
