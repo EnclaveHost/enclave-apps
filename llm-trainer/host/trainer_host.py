@@ -154,6 +154,9 @@ def settings(cfg, cc):
         "distill": bool(c.get("distill", False)),
         "w_topk": clamp(c.get("w_topk", 0.5), 0.0, 5.0, float),
         "distill_rows": clamp(c.get("distill_rows", 0), 0, 1000000, int),
+        # learning-rate multiplier for the student's Engram (n-gram hash table + its key/value/conv; qwen4exp students),
+        # where facts are meant to live; the trainer's own default (10) when unset
+        "engram_lr_mult": (clamp(c["engram_lr_mult"], 0.0, 1000.0, float) if c.get("engram_lr_mult") is not None else None),
         "tokens_per_step": clamp(c.get("tokens_per_step", 32768), 1024, 1 << 21, int),
         "wd": clamp(c.get("wd", 0.0), 0.0, 1.0, float),
         "clip": clamp(c.get("clip", 1.0), 0.0, 100.0, float),
@@ -485,6 +488,7 @@ def run_job(job):
                      *(["--grad-ckpt"] if s.get("grad_ckpt") else []),
                      *(["--ul-data", os.path.join(CFG["work_dir"], "ul", s["ul_rows"]), "--ul-weight", str(s["ul_weight"])]
                        if s.get("ul_rows") and s.get("ul_weight", 0) > 0 and os.path.exists(os.path.join(CFG["work_dir"], "ul", s["ul_rows"])) else []),
+                     *(["--engram-lr-mult", str(s["engram_lr_mult"])] if s.get("engram_lr_mult") is not None else []),
                      "--min-lr", str(s["min_lr"]), "--warmup", str(s["warmup"]), "--sched", s["sched"], "--wd", str(s["wd"]),
                      "--clip", str(s["clip"]), "--seed", str(s["seed"]), "--ckpt-every", str(s["ckpt_every"] or s["steps"]),
                      "--out", out]
