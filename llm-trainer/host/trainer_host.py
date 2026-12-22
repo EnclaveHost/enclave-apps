@@ -42,6 +42,10 @@ DEFAULTS = {
     # benchmarks between runs (run_evals): the nn2code regression battery and the SecAlign security suite; empty = off
     "eval": {"regress": "", "regress_env": {}, "timeout_min": 120, "security": "", "server": "", "server_device": "",
              "security_port": 18930, "security_limit": 600},
+    # distillation (a job with "distill": true): a teacher pass over rows.bin on the lent card writes the teacher's
+    # top-K next-token log-probabilities over the student's vocabulary (tool: TEACHER.gguf rows.bin map out.topk), and
+    # the trainer adds a KL term to them (agFT --teacher-topk / --w-topk). Empty tool = off.
+    "distill": {"tool": "", "teacher": "", "map": "", "k": 32, "ubatch": 512, "timeout_min": 120, "mem_gb": 40, "env": {}},
 }
 STATES_DONE = ("done", "failed", "stopped")
 LOCK = threading.Lock()
@@ -145,6 +149,11 @@ def settings(cfg, cc):
         # unlikelihood rows (the model's own loops; agFT --ul-data): a file NAME inside work_dir/ul, never a path
         "ul_rows": (c.get("ul_rows") if isinstance(c.get("ul_rows"), str) and re.fullmatch(r"[A-Za-z0-9._-]+\.bin", c.get("ul_rows") or "") else None),
         "ul_weight": clamp(c.get("ul_weight", 0.0), 0.0, 5.0, float),
+        # distillation from the host's teacher (CFG["distill"]): on/off, the KL weight, and a cap on the rows the
+        # teacher reads (0 = all; the rest train on cross-entropy only)
+        "distill": bool(c.get("distill", False)),
+        "w_topk": clamp(c.get("w_topk", 0.5), 0.0, 5.0, float),
+        "distill_rows": clamp(c.get("distill_rows", 0), 0, 1000000, int),
         "tokens_per_step": clamp(c.get("tokens_per_step", 32768), 1024, 1 << 21, int),
         "wd": clamp(c.get("wd", 0.0), 0.0, 1.0, float),
         "clip": clamp(c.get("clip", 1.0), 0.0, 100.0, float),
@@ -366,6 +375,49 @@ def run_evals(job, model_path, c):
         pass
 
 
+def teacher_pass(job, d, unit, c):
+    """The teacher's top-K over rows.bin on the lent card (CFG["distill"]). Returns the .topk path, or None: a teacher
+    pass that fails or runs out of time is recorded on the job (distill_error) and the job trains on cross-entropy only."""
+    t = CFG.get("distill") or {}
+    s = job["settings"]
+    if not (t.get("tool") and t.get("teacher") and t.get("map")) or not all(os.path.exists(t[k]) for k in ("tool", "teacher", "map")):
+        job["distill_error"] = "no teacher configured on this host"
+        save(job)
+        return None
+    out = os.path.join(d, "teacher.topk")
+    args = [t["tool"], t["teacher"], os.path.join(d, "rows.bin"), t["map"], out, "--k", str(t.get("k", 32)),
+            "--ubatch", str(t.get("ubatch", 512))] + (["--rows", str(s["distill_rows"])] if s.get("distill_rows") else [])
+    tu = unit + "-teacher"
+    set_state(job, "teacher", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=tu)
+    t0 = time.time()
+    sh(["systemctl", "--user", "stop", tu])
+    sh(["systemd-run", "--user", f"--unit={tu}", "--collect", "-q", "-p", f"MemoryMax={t.get('mem_gb', 40)}G",
+        "-p", f"StandardOutput=file:{os.path.join(d, 'teacher.log')}", "-p", f"StandardError=file:{os.path.join(d, 'teacher.log')}",
+        "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
+        # the teacher's ggml CUDA backend is a plugin; its CUDA runtime is found through the configured environment
+        *[x for k, v in (t.get("env") or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k) for x in ("-E", f"{k}={v}")],
+        "--working-directory", d, *args], check=True)
+    while unit_active(tu):
+        if job.get("stop"):
+            sh(["systemctl", "--user", "stop", tu], timeout=120)
+            raise InterruptedError()
+        if time.time() - t0 > 60 * float(t.get("timeout_min", 120)):
+            sh(["systemctl", "--user", "stop", tu], timeout=120)
+            break
+        time.sleep(5)
+    last = "\n".join(tail(os.path.join(d, "teacher.log"), 5))
+    job["teacher_s"] = round(time.time() - t0)
+    if os.path.exists(out) and last.rstrip().endswith("done"):
+        job["distill_topk"] = out
+        save(job)
+        return out
+    job["distill_error"] = ("timed out after %d min" % (job["teacher_s"] // 60) if job["teacher_s"] >= 60 * float(t.get("timeout_min", 120))
+                            else "teacher pass failed: " + (last.strip().splitlines() or ["no log"])[-1][-300:])
+    save(job)
+    log(f"job {job['id']}: {job['distill_error']}; training without distillation")
+    return None
+
+
 def run_job(job):
     d = job_dir(job["id"])
     unit = f"llm-trainer-job-{job['id']}"
@@ -427,6 +479,9 @@ def run_job(job):
                      "--out", out]
             if s["held"] and os.path.exists(os.path.join(d, "eval.bin")) and s["eval_every"]:
                 train += ["--eval-data", os.path.join(d, "eval.bin"), "--eval-every", str(s["eval_every"])]
+            topk = teacher_pass(job, d, unit, c) if s.get("distill") else None
+            if topk:
+                train += ["--teacher-topk", topk, "--w-topk", str(s["w_topk"])]
             set_state(job, "training", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=unit)
             # A CUDA start can fail transiently with "CUDA-capable device(s) is/are busy or unavailable" (seen 2026-12-20
             # with an MPS server on the host's cards; the next job a minute later started cleanly): try again, twice,
