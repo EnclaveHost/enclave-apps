@@ -390,21 +390,32 @@ def teacher_pass(job, d, unit, c):
     tu = unit + "-teacher"
     set_state(job, "teacher", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=tu)
     t0 = time.time()
-    sh(["systemctl", "--user", "stop", tu])
-    sh(["systemd-run", "--user", f"--unit={tu}", "--collect", "-q", "-p", f"MemoryMax={t.get('mem_gb', 40)}G",
-        "-p", f"StandardOutput=file:{os.path.join(d, 'teacher.log')}", "-p", f"StandardError=file:{os.path.join(d, 'teacher.log')}",
-        "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
-        # the teacher's ggml CUDA backend is a plugin; its CUDA runtime is found through the configured environment
-        *[x for k, v in (t.get("env") or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k) for x in ("-E", f"{k}={v}")],
-        "--working-directory", d, *args], check=True)
-    while unit_active(tu):
-        if job.get("stop"):
-            sh(["systemctl", "--user", "stop", tu], timeout=120)
-            raise InterruptedError()
-        if time.time() - t0 > 60 * float(t.get("timeout_min", 120)):
-            sh(["systemctl", "--user", "stop", tu], timeout=120)
-            break
-        time.sleep(5)
+    # the card can be "busy or unavailable" for a while after the previous job's process (2026-12-22: the teacher
+    # started 11 s after a stopped trainer and its model load failed): like the trainer, try again, twice, when the
+    # pass died that way
+    for attempt in range(3):
+        sh(["systemctl", "--user", "stop", tu])
+        sh(["systemd-run", "--user", f"--unit={tu}", "--collect", "-q", "-p", f"MemoryMax={t.get('mem_gb', 40)}G",
+            "-p", f"StandardOutput=file:{os.path.join(d, 'teacher.log')}", "-p", f"StandardError=file:{os.path.join(d, 'teacher.log')}",
+            "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
+            # the teacher's ggml CUDA backend is a plugin; its CUDA runtime is found through the configured environment
+            *[x for k, v in (t.get("env") or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k) for x in ("-E", f"{k}={v}")],
+            "--working-directory", d, *args], check=True)
+        while unit_active(tu):
+            if job.get("stop"):
+                sh(["systemctl", "--user", "stop", tu], timeout=120)
+                raise InterruptedError()
+            if time.time() - t0 > 60 * float(t.get("timeout_min", 120)):
+                sh(["systemctl", "--user", "stop", tu], timeout=120)
+                break
+            time.sleep(5)
+        tl = "\n".join(tail(os.path.join(d, "teacher.log"), 200))
+        if not tl.rstrip().endswith("done") and "busy or unavailable" in tl.split("rows ")[-1] \
+                and attempt < 2 and time.time() - t0 < 60 * float(t.get("timeout_min", 120)):
+            log(f"job {job['id']}: the card was busy or unavailable for the teacher (try {attempt + 1}); trying again in 30 s")
+            time.sleep(30)
+            continue
+        break
     last = "\n".join(tail(os.path.join(d, "teacher.log"), 5))
     job["teacher_s"] = round(time.time() - t0)
     if os.path.exists(out) and last.rstrip().endswith("done"):
