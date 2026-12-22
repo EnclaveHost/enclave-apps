@@ -45,7 +45,7 @@ DEFAULTS = {
     # distillation (a job with "distill": true): a teacher pass over rows.bin on the lent card writes the teacher's
     # top-K next-token log-probabilities over the student's vocabulary (tool: TEACHER.gguf rows.bin map out.topk), and
     # the trainer adds a KL term to them (agFT --teacher-topk / --w-topk). Empty tool = off.
-    "distill": {"tool": "", "teacher": "", "map": "", "k": 32, "ubatch": 512, "timeout_min": 120, "mem_gb": 40, "env": {}},
+    "distill": {"tool": "", "teacher": "", "map": "", "k": 32, "ubatch": 512, "timeout_min": 120, "mem_gb": 40, "env": {}, "exclude_ids": []},
 }
 STATES_DONE = ("done", "failed", "stopped")
 LOCK = threading.Lock()
@@ -378,6 +378,13 @@ def run_evals(job, model_path, c):
         pass
 
 
+def exclude_ids_arg():
+    """CFG distill.exclude_ids: student token ids kept out of the teacher's distribution (a thinking teacher offers
+    <think> / </think> among its likeliest next tokens, and distilled students began replies with <think>)."""
+    ids = [int(x) for x in ((CFG.get("distill") or {}).get("exclude_ids") or []) if isinstance(x, int) and 0 <= x < 65535]
+    return ",".join(str(x) for x in ids)
+
+
 def teacher_pass(job, d, unit, c):
     """The teacher's top-K over rows.bin on the lent card (CFG["distill"]). Returns the .topk path, or None: a teacher
     pass that fails or runs out of time is recorded on the job (distill_error) and the job trains on cross-entropy only."""
@@ -389,7 +396,8 @@ def teacher_pass(job, d, unit, c):
         return None
     out = os.path.join(d, "teacher.topk")
     args = [t["tool"], t["teacher"], os.path.join(d, "rows.bin"), t["map"], out, "--k", str(t.get("k", 32)),
-            "--ubatch", str(t.get("ubatch", 512))] + (["--rows", str(s["distill_rows"])] if s.get("distill_rows") else [])
+            "--ubatch", str(t.get("ubatch", 512))] + (["--rows", str(s["distill_rows"])] if s.get("distill_rows") else []) \
+        + (["--exclude-ids", excl] if (excl := exclude_ids_arg()) else [])
     tu = unit + "-teacher"
     set_state(job, "teacher", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=tu)
     t0 = time.time()
@@ -496,7 +504,7 @@ def run_job(job):
                 train += ["--eval-data", os.path.join(d, "eval.bin"), "--eval-every", str(s["eval_every"])]
             topk = teacher_pass(job, d, unit, c) if s.get("distill") else None
             if topk:
-                train += ["--teacher-topk", topk, "--w-topk", str(s["w_topk"])]
+                train += ["--teacher-topk", topk, "--w-topk", str(s["w_topk"])] + (["--topk-drop-ids", excl] if (excl := exclude_ids_arg()) else [])
             set_state(job, "training", card={"uuid": c[0], "cc": f"{c[1][0]}.{c[1][1]}", "mem_mib": c[3]}, unit=unit)
             # A CUDA start can fail transiently with "CUDA-capable device(s) is/are busy or unavailable" (seen 2026-12-20
             # with an MPS server on the host's cards; the next job a minute later started cleanly): try again, twice,
