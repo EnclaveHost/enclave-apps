@@ -241,6 +241,7 @@ fn main() {
             cluster: Rc::new(cluster),
             buckets: cfg.buckets.clone(),
             credentials: cfg.credentials.clone(),
+            scopes: cfg.scopes.clone(),
             region: cfg.region.clone(),
             boot_error: Default::default(),
         });

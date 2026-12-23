@@ -101,6 +101,19 @@ fn parse_auth(v: &str) -> Option<(String, String, String, String, Vec<String>, S
     Some((ak.to_string(), date.to_string(), region.to_string(), service.to_string(), signed?, sig?))
 }
 
+/// The access key a request is signed with (after verify said Ok, the key that signed it).
+pub fn access_key_of(req: &Request) -> Option<String> {
+    parse_auth(req.header("authorization")?).map(|t| t.0)
+}
+
+/// Whether the key `ak` may reach `bucket`: a key with a scope reaches only its buckets; any other, every bucket.
+pub fn permits(scopes: &std::collections::HashMap<String, Vec<String>>, ak: Option<&str>, bucket: &str) -> bool {
+    match ak.and_then(|k| scopes.get(k)) {
+        Some(list) => list.iter().any(|b| b == bucket),
+        None => ak.is_some(),
+    }
+}
+
 pub fn verify(req: &Request, credentials: &[(String, String)]) -> Verdict {
     let Some(auth) = req.header("authorization") else {
         return Verdict::Denied("AccessDenied", "requests must be signed (SigV4)".into());
@@ -166,6 +179,20 @@ pub fn verify(req: &Request, credentials: &[(String, String)]) -> Verdict {
         Verdict::Ok
     } else {
         Verdict::Denied("SignatureDoesNotMatch", "signature does not match".into())
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::permits;
+    #[test]
+    fn a_scoped_key_reaches_only_its_buckets_and_others_reach_all() {
+        let mut s = std::collections::HashMap::new();
+        s.insert("kvm".to_string(), vec!["kvm-box".to_string()]);
+        assert!(permits(&s, Some("kvm"), "kvm-box"));
+        assert!(!permits(&s, Some("kvm"), "ipfs"), "the platform's bucket is not the KVM Box key's");
+        assert!(permits(&s, Some("platform"), "ipfs") && permits(&s, Some("platform"), "kvm-box"));
+        assert!(!permits(&s, None, "ipfs"), "no key, no bucket");
     }
 }
 

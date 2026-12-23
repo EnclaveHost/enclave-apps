@@ -16,6 +16,8 @@ pub struct App {
     pub cluster: Rc<Cluster>,
     pub buckets: Vec<String>,
     pub credentials: Vec<(String, String)>,
+    /// access key id -> the only buckets it reaches (config.rs)
+    pub scopes: std::collections::HashMap<String, Vec<String>>,
     pub region: String,
     pub boot_error: std::cell::RefCell<Option<String>>,
 }
@@ -144,6 +146,10 @@ pub async fn handle(app: &App, req: &Request, w: &mut TcpStream) -> std::io::Res
         Verdict::Ok => {}
         Verdict::Denied(code, msg) => return send(w, err(403, code, &msg, &resource), ka).await,
     }
+    // the key that signed it, and what it may reach (a scoped key: only its buckets)
+    let ak = sigv4::access_key_of(req);
+    let scoped = ak.as_deref().is_some_and(|k| app.scopes.contains_key(k));
+    let may = |b: &str| sigv4::permits(&app.scopes, ak.as_deref(), b);
     let store = app.cluster.clone();
     if !store.ready() {
         let msg = app.boot_error.borrow().clone().unwrap_or_else(|| "index is loading".into());
@@ -156,6 +162,9 @@ pub async fn handle(app: &App, req: &Request, w: &mut TcpStream) -> std::io::Res
 
     // signed diagnostics: can this deployment reach the Sia hosts it would upload to?
     if req.path == "/" && has("sia-diag") && req.method == "GET" {
+        if scoped {
+            return send(w, err(403, "AccessDenied", "the diagnostics are not for a key scoped to buckets", &resource), ka).await;
+        }
         let limit = qv("limit").and_then(|v| v.parse().ok()).unwrap_or(60);
         let secs = qv("timeout").and_then(|v| v.parse().ok()).unwrap_or(30);
         // ?replica=<name> picks the indexer whose hosts are probed (default: the first loaded one)
@@ -181,12 +190,16 @@ pub async fn handle(app: &App, req: &Request, w: &mut TcpStream) -> std::io::Res
         let bs: String = app
             .buckets
             .iter()
+            .filter(|b| may(b))
             .map(|b| format!("<Bucket><Name>{}</Name><CreationDate>2026-10-14T00:00:00.000Z</CreationDate></Bucket>", xml_escape(b)))
             .collect();
         return send(w, xml(200, format!("<ListAllMyBucketsResult><Owner><ID>sia-s3</ID></Owner><Buckets>{bs}</Buckets></ListAllMyBucketsResult>")), ka).await;
     }
     if !app.buckets.contains(&bucket) {
         return send(w, err(404, "NoSuchBucket", "The specified bucket does not exist.", &resource), ka).await;
+    }
+    if !may(&bucket) {
+        return send(w, err(403, "AccessDenied", "this key does not reach that bucket", &resource), ka).await;
     }
 
     if key.is_empty() {
@@ -209,7 +222,7 @@ pub async fn handle(app: &App, req: &Request, w: &mut TcpStream) -> std::io::Res
             let src = percent_decode(req.header("x-amz-copy-source").unwrap().trim_start_matches('/'));
             let src = src.split('?').next().unwrap_or("").to_string();
             let (sb, sk) = src.split_once('/').unwrap_or((&src, ""));
-            if !app.buckets.iter().any(|b| b == sb) || sk.is_empty() {
+            if !app.buckets.iter().any(|b| b == sb) || !may(sb) || sk.is_empty() {
                 return send(w, err(400, "InvalidArgument", "bad x-amz-copy-source", &resource), ka).await;
             }
             let r = match store.copy((sb, sk), (&bucket, &key)).await {
