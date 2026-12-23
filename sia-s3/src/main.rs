@@ -180,6 +180,7 @@ fn main() {
             store: Default::default(),
             buckets: cfg.buckets.clone(),
             credentials: cfg.credentials.clone(),
+            scopes: cfg.scopes.clone(),
             region: cfg.region.clone(),
             indexer: cfg.indexer.clone(),
             boot_error: Default::default(),
