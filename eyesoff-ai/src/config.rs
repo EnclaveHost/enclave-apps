@@ -284,6 +284,16 @@ pub struct AppConfig {
     /// pre-pass router keeps doing the work.
     #[serde(default)]
     pub tools: Option<crate::tools::ToolsConfig>,
+    /// The tool-call syntax THIS model was trained on, overriding
+    /// `tools.call_format` for it alone. `tools` is one deployment-wide block
+    /// (its http tools carry their own credentials), so a catalog entry that
+    /// restated it to change one field would have to copy all of it. Absent
+    /// keeps the deployment's format. Needed as soon as one deployment serves
+    /// models of two families: Qwen4-35B is taught `qwen-xml`, and qwen2.5-0.5b,
+    /// shown the same, answered every turn with `<tool_call>` followed by a
+    /// `<tool_response>` it wrote itself (2026-12-22); it was trained on `hermes`.
+    #[serde(default)]
+    pub call_format: Option<crate::tools::CallFormat>,
     /// VISION BY DELEGATION: absent (the default) means an attached image is
     /// read by the SERVING model itself, which needs a model whose volume
     /// carries a projector (`vision` below). Present points at a sibling
@@ -488,7 +498,11 @@ pub fn load_raw() -> Result<serde_json::Value, String> {
 }
 
 pub fn from_value(v: serde_json::Value) -> Result<AppConfig, String> {
-    serde_json::from_value(v).map_err(|e| format!("config: {e}"))
+    let mut cfg: AppConfig = serde_json::from_value(v).map_err(|e| format!("config: {e}"))?;
+    if let (Some(f), Some(t)) = (cfg.call_format, cfg.tools.as_mut()) {
+        t.call_format = f;
+    }
+    Ok(cfg)
 }
 
 /// The effective AppConfig for one catalog model: `entry`'s fields overlaid

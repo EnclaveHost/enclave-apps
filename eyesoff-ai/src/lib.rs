@@ -7897,8 +7897,13 @@ impl CallGate {
     /// belongs to the user now: silence would be the worse failure.
     fn flush(&mut self) -> Option<String> {
         self.decided = true;
-        self.suppress = false;
-        let out = std::mem::take(&mut self.held);
+        let held = std::mem::take(&mut self.held);
+        // held as a call and nothing ran it: if it was only an imitation of
+        // the protocol, the user gets the answer inside it, not the tags
+        let out = match std::mem::take(&mut self.suppress) {
+            true => unrun_markup_removed(&held).unwrap_or(held),
+            false => held,
+        };
         (!out.is_empty()).then_some(out)
     }
 
@@ -8036,6 +8041,45 @@ fn attempted_call(text: &str) -> bool {
     text[body..]
         .find("<tool_call>")
         .is_some_and(|i| text[body + i + "<tool_call>".len()..].contains('{'))
+}
+
+/// The tags a model writes when it IMITATES the tool protocol instead of
+/// using it. Only the server writes a `<tool_response>`, and a `<tool_call>`
+/// with no object after it called nothing (see attempted_call).
+const UNRUN_TAGS: [&str; 4] = ["<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+
+/// An answer that opens like a call but called nothing, with the imitation
+/// taken out. qwen2.5-0.5b, offered the search tools, answered every turn
+/// (2026-12-22) as `<tool_call>\n<tool_response>\nThe fastest land animal is
+/// the cheetah...\n</tool_response>`: an empty call, then a result it wrote
+/// itself around its own answer. Nothing parses or runs, so the gate flushed
+/// the whole thing onto the page. What is left once the tags go is the answer.
+///
+/// None (leave the text alone) unless the body OPENS with one of the tags and
+/// no call was attempted - the same test the gate holds on, so an answer that
+/// explains the tags somewhere in its prose is never edited, and an attempted
+/// call keeps its own path (the rewrite request, then the refusal note).
+fn unrun_markup_removed(body: &str) -> Option<String> {
+    let t = body.trim_start();
+    if !UNRUN_TAGS.iter().any(|tag| t.starts_with(tag)) || attempted_call(body) {
+        return None;
+    }
+    let mut out = t.to_string();
+    for tag in UNRUN_TAGS {
+        out = out.replace(tag, "");
+    }
+    Some(out.trim().to_string())
+}
+
+/// The whole reply, think block included, with unrun_markup_removed applied
+/// to the part after the block.
+fn reply_without_unrun_markup(text: &str) -> String {
+    let body = text.rfind("</think>").map_or(0, |i| i + "</think>".len());
+    match unrun_markup_removed(&text[body..]) {
+        Some(clean) if body == 0 => clean,
+        Some(clean) => format!("{}\n\n{clean}", text[..body].trim_end()),
+        None => text.to_string(),
+    }
 }
 
 /// How much of an unparseable call a note carries. Long enough to show the
@@ -11464,7 +11508,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
                     // refusal; raw dead JSON is not an answer
                     let text = match refused {
                         Some(n) => note_for_unrun(&s.text, n),
-                        None => s.text.clone(),
+                        None => reply_without_unrun_markup(&s.text),
                     };
                     // the prompt force-opened the think block; restore the tag
                     // so the reply carries a complete one
@@ -13026,6 +13070,54 @@ mod tests {
         assert_eq!(g.push("{\"name\":\"a\"}"), None);
         // the reasoning went out, the call did not
         assert!(g.flush().unwrap().trim_start().starts_with("<tool_call>"));
+    }
+
+    /// qwen2.5-0.5b offered the search tools, 2026-12-22: an empty call and a
+    /// result it wrote itself. Held as a call, nothing runs it, and the flush
+    /// hands over the answer inside it - not the tags.
+    #[test]
+    fn an_imitated_call_is_flushed_as_its_answer() {
+        let mut g = CallGate::new(true, false);
+        for d in ["<tool_call>", "\n<tool_response>\n", "The fastest land animal is the cheetah.", "\n</tool_response>"] {
+            assert_eq!(g.push(d), None, "held while it looks like a call");
+        }
+        assert_eq!(g.flush().as_deref(), Some("The fastest land animal is the cheetah."));
+    }
+
+    #[test]
+    fn only_an_imitation_loses_its_tags() {
+        let fake = "<tool_call>\n<tool_response>\nThe cheetah.\n</tool_response>";
+        assert_eq!(reply_without_unrun_markup(fake), "The cheetah.");
+        // a think block stays, the body after it is cleaned
+        assert_eq!(reply_without_unrun_markup(&format!("Easy one.\n</think>\n{fake}")), "Easy one.\n</think>\n\nThe cheetah.");
+        // a call that was ATTEMPTED is not an imitation: its own path handles it
+        let attempted = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"cheetah\"}}\n</tool_call>";
+        assert_eq!(reply_without_unrun_markup(attempted), attempted);
+        // an answer that EXPLAINS the tags is prose, and is never edited
+        let prose = "The server wraps results in <tool_response> tags.";
+        assert_eq!(reply_without_unrun_markup(prose), prose);
+        // and a gate holding a real (unexecuted) call still delivers it whole
+        let mut g = CallGate::new(true, false);
+        assert_eq!(g.push(attempted), None);
+        assert_eq!(g.flush().as_deref(), Some(attempted));
+    }
+
+    /// One deployment, two model families: the 35B keeps the deployment's
+    /// qwen-xml, the catalog entry that names hermes gets hermes, and the
+    /// deployment's tools block (credentials and all) is not restated.
+    #[test]
+    fn a_catalog_entry_may_name_its_own_call_format() {
+        let mut raw: serde_json::Value = serde_json::from_slice(config::APP_CONFIG_JSON).unwrap();
+        raw["tools"] = serde_json::json!({ "builtin": ["web_search"], "call_format": "qwen-xml" });
+        let top = config::resolve_entry(&raw, "big", serde_json::json!({})).unwrap();
+        assert_eq!(top.tools.unwrap().call_format, tools::CallFormat::QwenXml);
+        let small = config::resolve_entry(&raw, "small", serde_json::json!({ "call_format": "hermes" })).unwrap();
+        let t = small.tools.unwrap();
+        assert_eq!(t.call_format, tools::CallFormat::Hermes);
+        assert_eq!(t.builtin, vec!["web_search".to_string()]);
+        // no tools block: the field has nothing to change and changes nothing
+        raw.as_object_mut().unwrap().remove("tools");
+        assert!(config::resolve_entry(&raw, "small", serde_json::json!({ "call_format": "hermes" })).unwrap().tools.is_none());
     }
 
     #[test]
