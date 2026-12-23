@@ -94,6 +94,7 @@ func followSecrets(auth *ownerAuth, url string, sleep func(time.Duration)) {
 func applySecrets(auth *ownerAuth, url string, lastErr *string) bool {
 	secrets, err := fetchSecrets(url)
 	if err == nil {
+		keeper.configure(secrets) // the Moonlight pairing kept across restarts, when the Secrets name where (sunshinestate.go)
 		var sum []byte
 		if sum, err = ownerPasswordFrom(secrets); err == nil {
 			*lastErr = ""

@@ -173,6 +173,9 @@ func moonlightPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, reply := pairSunshine(input.Pin, input.Name)
+	if status == 200 {
+		keeper.saveSoon() // a new client: put it where the next boot finds it
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	w.Write(reply)
