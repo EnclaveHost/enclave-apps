@@ -6,7 +6,7 @@
 use crate::bindings::wasi::clocks::monotonic_clock;
 use crate::bindings::wasi::http::outgoing_handler;
 use crate::bindings::wasi::http::types::{
-    Fields, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme,
+    Fields, IncomingResponse, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme,
 };
 use crate::bindings::wasi::io::poll;
 use crate::bindings::wasi::io::streams::StreamError;
@@ -109,6 +109,57 @@ pub fn request_with_tick(
     tick_s: u64,
     tick: &mut dyn FnMut(u64) -> bool,
 ) -> Result<Response, String> {
+    let (resp, authority, ns) = start(&r, tick_s, tick)?;
+    let status = resp.status();
+    let rh = resp.headers();
+    let location = first_header(&rh, "location");
+    let ctype = first_header(&rh, "content-type");
+    let headers: Vec<(String, String)> = rh
+        .entries()
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), String::from_utf8_lossy(&v).into_owned()))
+        .collect();
+    drain(resp, &authority, ns, r.timeout_s, r.max_bytes, status, location, ctype, headers)
+}
+
+/// One outbound request whose body is handed to `on_chunk` as it arrives, for a response that is a stream (an
+/// engine's NDJSON or SSE tokens) rather than one document. `on_chunk` returning false abandons the read (the
+/// reader left). Returns the status; a non-2xx body is read whole and returned in the error. The deadline
+/// (`timeout_s`) bounds the first byte and each gap between chunks, not the whole stream: a long answer that keeps
+/// arriving is never cut off for its length.
+pub fn request_stream(r: HttpReq, on_chunk: &mut dyn FnMut(&[u8]) -> bool) -> Result<u16, String> {
+    let (resp, authority, _ns) = start(&r, 0, &mut |_| true)?;
+    let status = resp.status();
+    let rbody = resp.consume().map_err(|_| "response body unavailable")?;
+    let stream = rbody.stream().map_err(|_| "response stream unavailable")?;
+    let mut err_body = Vec::new();
+    loop {
+        match stream.blocking_read(64 * 1024) {
+            Ok(chunk) if chunk.is_empty() => continue,
+            Ok(chunk) => {
+                if !(200..300).contains(&status) {
+                    err_body.extend_from_slice(&chunk);
+                    if err_body.len() > 16 * 1024 { break; }
+                } else if !on_chunk(&chunk) {
+                    return Err("client disconnected".into());
+                }
+            }
+            Err(StreamError::Closed) => break,
+            Err(e) => return Err(format!("the stream from {authority} broke: {e:?}")),
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("{authority} answered {status}: {}", String::from_utf8_lossy(&err_body).chars().take(400).collect::<String>()));
+    }
+    Ok(status)
+}
+
+/// Send `r` and wait for the response headers. -> (the response, its authority, the timeout in ns)
+fn start(
+    r: &HttpReq,
+    tick_s: u64,
+    tick: &mut dyn FnMut(u64) -> bool,
+) -> Result<(IncomingResponse, String, u64), String> {
     let (scheme_s, authority, path) = split_url(r.url)?;
     let scheme = match scheme_s.as_str() {
         "https" => Scheme::Https,
@@ -184,16 +235,21 @@ pub fn request_with_tick(
         .ok_or("no response")?
         .map_err(|_| "response taken twice")?
         .map_err(|e| egress_err(&authority, &format!("{e}")))?;
-    let status = resp.status();
-    let rh = resp.headers();
-    let location = first_header(&rh, "location");
-    let ctype = first_header(&rh, "content-type");
-    let headers: Vec<(String, String)> = rh
-        .entries()
-        .into_iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), String::from_utf8_lossy(&v).into_owned()))
-        .collect();
+    Ok((resp, authority, ns))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn drain(
+    resp: IncomingResponse,
+    authority: &str,
+    ns: u64,
+    timeout_s: u64,
+    max_bytes: usize,
+    status: u16,
+    location: Option<String>,
+    ctype: Option<String>,
+    headers: Vec<(String, String)>,
+) -> Result<Response, String> {
     let mut out = Vec::new();
     let mut truncated = false;
     // the whole read, not just one gap in it: an SSE response is drained
@@ -216,8 +272,8 @@ pub fn request_with_tick(
                         out.extend_from_slice(&chunk);
                         // one byte PAST the cap before calling it truncated:
                         // a response of exactly max_bytes is whole
-                        if out.len() > r.max_bytes {
-                            out.truncate(r.max_bytes);
+                        if out.len() > max_bytes {
+                            out.truncate(max_bytes);
                             truncated = true;
                             break;
                         }
@@ -231,7 +287,7 @@ pub fn request_with_tick(
     if timed_out && out.is_empty() {
         return Err(format!(
             "the response body from {authority} did not finish within {}s",
-            r.timeout_s
+            timeout_s
         ));
     }
     Ok(Response { status, body: out, location, ctype, headers, truncated })

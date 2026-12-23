@@ -174,6 +174,18 @@ pub struct AppConfig {
     /// share - this is the big-model path).
     #[serde(default = "default_backend")]
     pub backend: String,
+    /// backend "upstream": the engine that generates for this model, OUTSIDE the guest - an Ollama-style
+    /// `/api/generate` server (raw prompts, NDJSON stream), reached through a route the deployment names
+    /// (e.g. "http://ruby:80"). The app still builds every prompt itself (this entry's template, tokenizer, tools,
+    /// thinking) and reads the reply as text, so the model behaves as the same model on another engine. Nothing the
+    /// engine sees is masked: the host and its cards can read the conversation (it is the Shield-off trust level).
+    /// The catalog key of an upstream entry is a name, not a volume: the model needs no weights in the guest, only
+    /// its tokenizer (tokenizer "local" + tokenizer_file).
+    #[serde(default)]
+    pub upstream: Option<String>,
+    /// the model name the upstream engine serves (its /v1/models id); default: this entry's name
+    #[serde(default)]
+    pub upstream_model: Option<String>,
     /// the attached model volume (Tinfoil Modelwrap) holding the weights: the
     /// platform mounts it read-only at /models/<model_volume>. Optional file
     /// overrides for non-standard layouts, tried BEFORE the conventional
