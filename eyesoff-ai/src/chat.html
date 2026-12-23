@@ -70,6 +70,9 @@
     --err-bg: #fef2f2; --err-border: #fecaca;
     --shadow: 0 4px 24px rgba(0,0,0,.10);
     --accent: #10a37f;
+    /* enclave.host's attestation colours (site/css/src/tokens.css): jade only on hardware evidence, iris for Enclave
+       Shield's masked offload, red for unmasked */
+    --jade: #0a8a63; --iris: #4f5fd6; --danger: #c62828;
   }
   :root[data-theme="dark"] {
     color-scheme: dark;
@@ -84,6 +87,7 @@
     --err-bg: rgba(248,113,113,.08); --err-border: rgba(248,113,113,.30);
     --shadow: 0 8px 32px rgba(0,0,0,.45);
     --accent: #10a37f;
+    --jade: #2FE6A8; --iris: #8FA2FF; --danger: #FF6B6B;
   }
 
   /* Self-hosted color-emoji fallback (Noto COLRv1, served by the app at
@@ -266,6 +270,9 @@
   .seg-row > span { font-size: 12px; color: var(--text-3); font-weight: 500; }
   .seg { display: flex; background: var(--hover); border-radius: 9px; padding: 3px; margin-left: auto; }
   .seg button { padding: 4px 12px; border-radius: 7px; font-size: 12.5px; color: var(--text-2); }
+  .att-shield { padding: 4px 0 10px; border-bottom: 1px solid var(--border-soft); margin-bottom: 10px; }
+  .att-shield .att-shield-hint { font-weight: 400; color: var(--text-3); font-size: 12px; }
+  .att-shield .seg button:disabled { opacity: .5; }
   .seg button.on { background: var(--bg-menu); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 500; }
   .seg button:disabled { opacity: .4; }
 
@@ -466,6 +473,35 @@
   }
   /* where a loop stands, above the calls it has made so far */
   .toolhead { color: var(--text-3); font-size: 12px; padding: 0 2px 2px; }
+  /* a run of consecutive calls collapsed into one row of its own; expanding
+     it reveals the individual call rows below */
+  details.toolgroup {
+    font-size: 12.5px; border-radius: 10px; background: var(--hover);
+    border: 1px solid var(--border-soft);
+  }
+  details.toolgroup > summary {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    cursor: pointer; list-style: none;
+  }
+  details.toolgroup > summary::-webkit-details-marker { display: none; }
+  details.toolgroup > summary:hover { background: var(--hover); border-radius: 9px; }
+  details.toolgroup > summary .chev {
+    flex: none; color: var(--text-3); transition: transform .15s;
+  }
+  details.toolgroup[open] > summary .chev { transform: rotate(90deg); }
+  .toolgroup .tglbl {
+    flex: 1; min-width: 0; color: var(--text-2); font-size: 12px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .toolgroup .tms { color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
+  .toolgroup.err > summary .tglbl { color: var(--err); }
+  .toolgroup .trows { padding: 4px 0 0; display: flex; flex-direction: column; gap: 4px; }
+  /* a whole run of Thoughts and calls folded into one row ("Worked: ...");
+     opened, it holds the same blocks as before, inset a little */
+  details.workgroup > .trows { padding: 6px 8px 8px; }
+  details.workgroup .tlead { margin: 0; }
+  /* the call in flight, shown under its collapsed run while it runs */
+  details.toolcall.tpeek { margin-top: -2px; }
 
   /* subagents: one card each, nested by depth, the agent's own calls and
      live text inside. Its final message is what the parent read. */
@@ -808,6 +844,54 @@
   .att-status.warn { color: var(--warn); }
   /* still fetching: same line, no icon, no colour that means anything */
   .att-status.wait { color: var(--text-3); }
+  /* the two attestations in the popup, in enclave.host's colours: the CPU is a hardware TEE (jade); the GPU is outside the
+     confidential boundary, iris while Shield masks what it sees and red while it computes on plaintext */
+  .att-sec.att-tone { border-left: 3px solid; padding-left: 12px; border-radius: 4px; }
+  .att-sec.att-tone.tee { border-color: var(--jade); background: color-mix(in srgb, var(--jade) 7%, transparent); }
+  .att-sec.att-tone.shield { border-color: var(--iris); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-sec.att-tone.exposed { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, transparent); }
+  .att-pill { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; text-transform: uppercase;
+    letter-spacing: .06em; padding: .2em .6em; border-radius: 5px; border: 1px solid; margin-right: 8px; vertical-align: 1px; }
+  .att-pill.tee { color: var(--jade); border-color: color-mix(in srgb, var(--jade) 45%, transparent); background: color-mix(in srgb, var(--jade) 8%, transparent); }
+  .att-pill.shield { color: var(--iris); border-color: color-mix(in srgb, var(--iris) 40%, transparent); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-pill.exposed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+  /* the compact view of a locally run guest: two panels, GPU first with its Shield switch, no scrolling */
+  #attOverlay .api-card.local { max-width: 640px; padding: 16px 18px; }
+  /* the title and its X stay put while the card scrolls (a short window, an opened "how this was checked") */
+  #attOverlay .api-head { position: sticky; top: -20px; z-index: 3; background: var(--bg-menu);
+    margin: -20px -22px 10px; padding: 20px 22px 8px; border-radius: 16px 16px 0 0; }
+  #attOverlay .api-card.local .api-head { top: -16px; margin: -16px -18px 8px; padding: 16px 18px 8px; }
+  #attOverlay .api-card.local #attIntro, #attOverlay .api-card.local #attShield { display: none; }
+  #attOverlay .api-card.local .att-body { margin: 8px 0 6px; }
+  .att-panel { border-left: 3px solid; border-radius: 6px; padding: 9px 12px 8px; margin-bottom: 9px; }
+  .att-panel.tee { border-color: var(--jade); background: color-mix(in srgb, var(--jade) 7%, transparent); }
+  .att-panel.shield { border-color: var(--iris); background: color-mix(in srgb, var(--iris) 7%, transparent); }
+  .att-panel.exposed { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, transparent); }
+  .att-panel-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+  .att-panel-head .att-pill { margin-right: 0; }
+  .att-panel-head .name { font-size: 13px; font-weight: 600; color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .att-panel-head .seg { margin-left: 0; }
+  .att-panel .say { font-size: 12.5px; color: var(--text-2); margin: 4px 0 6px; line-height: 1.45; }
+  .att-warn-line { font-size: 12.5px; line-height: 1.45; color: var(--danger); margin: 0 0 6px; }
+  .att-cards { display: grid; grid-template-columns: auto auto 1fr auto; gap: 3px 10px; font-size: 12px; align-items: baseline; margin: 2px 0 1px; }
+  .att-card { display: contents; }
+  .att-card-st { font: 600 10.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .05em; }
+  .att-card-st.tee { color: var(--jade); } .att-card-st.shield { color: var(--iris); } .att-card-st.exposed { color: var(--danger); }
+  .att-card-name { color: var(--text); white-space: nowrap; }
+  .att-card-id { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att-card-meta { color: var(--text-3); white-space: nowrap; }
+  .att-kv { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 3px 10px; font-size: 12px; align-items: baseline; }
+  .att-kv dt { color: var(--text-3); white-space: nowrap; }
+  .att-kv dd { color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att-kv dd.mono { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: copy; }
+  .att-kv dd.wide { grid-column: 2 / -1; }
+  .att-kv .att-chips { gap: 4px; flex-wrap: nowrap; }
+  .att-kv .att-chip { padding: 1px 7px; font-size: 11px; }
+  .att-panel details { margin-top: 5px; }
+  .att-panel summary { font-size: 12px; }
+  .att-panel details p, .att-panel details li { font-size: 11.5px; color: var(--text-3); line-height: 1.45; }
+  .att-reasons { margin: 6px 0 0 18px; padding: 0; font-size: 12px; color: var(--text-2); }
+  .att-reasons li { margin: 2px 0; }
   .api-card {
     background: var(--bg-menu); border: 1px solid var(--border-soft);
     border-radius: 16px; box-shadow: var(--shadow); padding: 20px 22px;
@@ -1056,8 +1140,8 @@
   .composer-outer { flex: none; padding: 4px 20px 0; }
   #composer {
     display: flex; align-items: flex-end; gap: 8px;
-    max-width: 768px; margin: 0 auto; padding: 10px 10px 10px 20px;
-    background: var(--composer); border-radius: 28px;
+    max-width: 768px; margin: 0 auto; padding: 6px 6px 6px 8px;
+    background: var(--composer); border-radius: 24px;
     border: 1px solid var(--border-soft);
     transition: box-shadow .15s;
   }
@@ -1065,20 +1149,22 @@
   #input {
     flex: 1; resize: none; border: 0; outline: none; background: transparent;
     color: var(--text); font-size: 15.5px; line-height: 1.5; font-family: inherit;
-    max-height: 200px; padding: 6px 0; caret-color: var(--text);
-    /* one line (23.25px) + padding = 35.25px, a hair under the 36px send
+    max-height: 200px; padding: 4px 0; caret-color: var(--text);
+    /* one line (23.25px) + padding = 31.25px, a hair under the 32px send
        button it bottom-aligns with - so a single line sits dead center */
   }
   #input::placeholder { color: var(--text-3); }
+  /* no attach button in front of it (a model without vision): keep the text off the rounded edge */
+  #attachWrap:not(.show) + #input { padding-left: 10px; }
   #sendBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none;
+    width: 32px; height: 32px; border-radius: 50%; flex: none;
     display: flex; align-items: center; justify-content: center;
     background: var(--btn); color: var(--btn-fg); transition: opacity .12s, transform .08s;
   }
   #sendBtn:not(:disabled):active { transform: scale(.92); }
   #sendBtn:disabled { opacity: .25; }
   #stopBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none;
+    width: 32px; height: 32px; border-radius: 50%; flex: none;
     display: flex; align-items: center; justify-content: center;
     background: var(--hover); color: var(--text); transition: transform .08s;
   }
@@ -1087,7 +1173,7 @@
 
   /* ---- attachments. The composer becomes a column when something is
      attached: a thumbnail strip on top, the usual row underneath. */
-  #composer.has-att { flex-direction: column; align-items: stretch; padding-left: 10px; }
+  #composer.has-att { flex-direction: column; align-items: stretch; padding-left: 8px; }
   #composer.has-att .crow { display: flex; align-items: flex-end; gap: 8px; }
   #composer.has-att #input { padding-left: 10px; }
   .crow { display: contents; }
@@ -1115,7 +1201,7 @@
   .att:hover .x, .att:focus-within .x { opacity: 1; }
   .att.pending { display: flex; align-items: center; justify-content: center; }
   #attachBtn {
-    width: 36px; height: 36px; border-radius: 50%; flex: none; display: flex;
+    width: 32px; height: 32px; border-radius: 50%; flex: none; display: flex;
     align-items: center; justify-content: center; color: var(--text-2);
   }
   #attachBtn:hover { background: var(--hover); color: var(--text); }
@@ -1437,7 +1523,12 @@
         </button>
       </div>
       <div class="att-status" id="attStatus"></div>
-      <p>This app runs inside a measured confidential VM. The hardware signs a report over its own launch
+      <div class="seg-row att-shield" id="attShield" hidden>
+        <span>Shield</span>
+        <span class="att-shield-hint" id="attShieldHint"></span>
+        <div class="seg"><button type="button" data-on="1">on</button><button type="button" data-on="0">off</button></div>
+      </div>
+      <p id="attIntro">This app runs inside a measured confidential VM. The hardware signs a report over its own launch
       measurement and over the TLS key that terminates <em>inside</em> the enclave. Those are the numbers
       below, straight out of the quote.</p>
       <div class="att-body" id="attBody"></div>
@@ -1704,7 +1795,7 @@
         <div id="attachWrap">
           <button id="attachBtn" type="button" aria-label="Add an image"
                   title="Add an image" aria-haspopup="menu" aria-expanded="false">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5l-7.6 7.6a4.5 4.5 0 0 1-6.4-6.4l8-8a3 3 0 0 1 4.3 4.3l-8 8a1.5 1.5 0 0 1-2.2-2.2l7.1-7.1"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
           </button>
           <div id="attachMenu" role="menu" aria-label="Add an image">
             <button class="m-item" type="button" id="menuUpload" role="menuitem">
@@ -2749,7 +2840,48 @@ async function setStoring(on) {
 $("storeToggle").addEventListener("click", () => setStoring(!storeOK));
 renderStoreToggle();
 
+// While a reply streams, persist() is called on every token. Each call
+// structured-clones the whole transcript into IndexedDB: on a long agent chat
+// (~3 MB of tool output) that is ~3 MB of fresh buffers per token, tens of
+// MB/s, and the renderer ran out of address space under that churn (the tab
+// died with "Aw, Snap!"). So during streaming the saves are throttled: the
+// first goes out at once, later ones coalesce into at most one per
+// PERSIST_STREAM_MS, and the record written is always the latest state.
+// Anything not streaming saves immediately, so every end-of-turn path (which
+// clears chat.streaming first) flushes in full.
+const PERSIST_STREAM_MS = 2000;
+const persistDue = new Map();   // chat -> {timer, last}
+
 function persist(chat) {
+  if (!chat) return;
+  let p = persistDue.get(chat);
+  if (chat.streaming) {
+    const now = Date.now();
+    if (!p) persistDue.set(chat, p = { timer: null, last: 0 });
+    if (p.timer) return;   // a save is already scheduled; it will read the latest state
+    const wait = p.last + PERSIST_STREAM_MS - now;
+    if (wait <= 0) { p.last = now; persistNow(chat); return; }
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      p.last = Date.now();
+      // a chat deleted meanwhile stays deleted
+      if (state.chats.includes(chat)) persistNow(chat);
+    }, wait);
+    return;
+  }
+  if (p) { clearTimeout(p.timer); persistDue.delete(chat); }
+  persistNow(chat);
+}
+
+// a refresh or tab close mid-answer: write the pending state now rather than
+// losing up to PERSIST_STREAM_MS of it
+addEventListener("pagehide", () => {
+  for (const [chat, p] of persistDue) {
+    if (p.timer) { clearTimeout(p.timer); p.timer = null; if (state.chats.includes(chat)) persistNow(chat); }
+  }
+});
+
+function persistNow(chat) {
   if (!db || !storeOK) return;
   try {
     // a chat given an Enclave session before its first message is not a
@@ -2769,6 +2901,9 @@ function persist(chat) {
 }
 
 function unpersist(id) {
+  for (const [c, p] of persistDue) {
+    if (c.id === id) { clearTimeout(p.timer); persistDue.delete(c); }
+  }
   if (!db) return;
   try { db.transaction("chats", "readwrite").objectStore("chats").delete(id); } catch (_) {}
 }
@@ -3200,12 +3335,27 @@ const callOfRow = new WeakMap();
 // ...and the same for the Thoughts in the text that led up to a call
 const leadOpen = new WeakSet();
 const callOfLead = new WeakMap();
+// A run of consecutive calls collapses into one group row. The open state
+// lives on the FIRST call of the run: the run is rebuilt at every token, but
+// a call object is stable across rebuilds, so the choice survives. The WeakSet
+// only ever holds a choice this person made - groups are COLLAPSED by default,
+// including while a call is in flight (the summary still says "running...").
+const groupOpen = new WeakSet();
 
 // What the model wrote before a call: its reasoning, and often a sentence on
 // what it is about to check. It stays on screen above the call it led to -
 // the answer after the result is a NEW generation, not this text again, so
 // dropping it (as the reply buffer's reset used to) loses it for good.
 // Nothing but tags and whitespace = nothing to keep.
+// A short line under a reply that the engine ended for a reason other than finishing: the loop guard (the model
+// started repeating itself) or the length budget. finish_reason "stop" (the model ended) and the rest say nothing.
+function stopReasonNote(meta) {
+  const why = meta && meta.finish_reason;
+  if (why === "repetition") return "Stopped: the model started repeating itself.";
+  if (why === "length") return "Stopped: the reply reached its length limit" + (meta.tokens ? " (" + meta.tokens + " tokens)." : ".");
+  return null;
+}
+
 function leadIn(text) {
   if (!text) return undefined;
   const i = text.lastIndexOf("<tool_call>");
@@ -3322,7 +3472,11 @@ function fillCall(row, c) {
 // `loop`, while a reply streams: where the loop stands (step n of N and the
 // clock), read off the server's tool events. A finished reply carries it on
 // its meta line instead.
-function toolsBlock(calls, loop) {
+// `tail`: finished Thoughts blocks the answer opened with, right after the
+// last call (detached from the answer by the caller). They belong to the
+// same stretch of work, so they join the last work run instead of standing
+// below it as a separate row.
+function toolsBlock(calls, loop, tail) {
   if (!calls || !calls.length) return null;
   const wrap = node('<div class="toolcalls"></div>');
   // max_calls 0 is no fixed count: the step still shows, without an "of"
@@ -3333,46 +3487,189 @@ function toolsBlock(calls, loop) {
       + (loop.max_seconds ? " · " + humanSecs(loop.elapsed_s) + " of " + humanSecs(loop.max_seconds) : "");
     wrap.appendChild(head);
   }
+  // Runs of consecutive calls collapse into ONE row each. A call's lead-in
+  // text (what the model wrote before it) marks a boundary: a lead can't be
+  // hidden, so a call carrying one starts a new run on its own. Within a
+  // run the first call anchors the open state (groupOpen).
+  const runs = [];
   for (const c of calls) {
-    if (typeof c.before === "string" && c.before) {
+    const hasLead = typeof c.before === "string" && !!c.before;
+    const last = runs[runs.length - 1];
+    if (!last || hasLead) runs.push({ anchor: c, leadCall: hasLead ? c : null, calls: [c] });
+    else last.calls.push(c);
+  }
+  // Then the whole stretch is cut into WORK runs: Thoughts blocks and call
+  // rows/groups with no prose between them. Prose the model wrote before a
+  // call stays on screen and splits runs; each run of two or more blocks
+  // folds into one collapsed "Worked: ..." row (workGroup) holding the same
+  // blocks, unchanged. A run's open state is keyed by a stable per-call
+  // object (workKey), like the call groups' anchors.
+  const segs = [];
+  let cur = null;
+  const addWork = (el, key) => {
+    if (!cur) segs.push(cur = { work: [], key, calls: [], thoughts: 0 });
+    cur.work.push(el);
+    return cur;
+  };
+  const addThink = (d, key) => {
+    // consecutive Thoughts share one lead box, the way they rendered before
+    const last = cur && cur.work[cur.work.length - 1];
+    if (last && last.classList.contains("tlead")) last.appendChild(d);
+    else { const w = node('<div class="tlead"></div>'); w.appendChild(d); addWork(w, key); }
+    cur.thoughts++;
+  };
+  for (const r of runs) {
+    if (r.leadCall) {
       const lead = node('<div class="tlead"></div>');
-      lead.innerHTML = assistantHtml(c.before, false, true);
+      lead.innerHTML = assistantHtml(r.leadCall.before, false, true);
       for (const d of lead.querySelectorAll("details.think")) {
-        callOfLead.set(d, c);
-        if (leadOpen.has(c)) d.open = true;
+        callOfLead.set(d, r.leadCall);
+        if (leadOpen.has(r.leadCall)) d.open = true;
       }
-      wrap.appendChild(lead);
+      let prose = null;
+      for (const ch of [...lead.childNodes]) {
+        if (ch.nodeType === 3 && !ch.textContent.trim()) continue;
+        if (ch.nodeType === 1 && ch.matches("details.think")) {
+          addThink(ch, workKey(r.leadCall, "lead"));
+          prose = null;
+        } else {
+          cur = null;
+          if (!prose) { prose = node('<div class="tlead"></div>'); segs.push({ prose }); }
+          prose.appendChild(ch);
+        }
+      }
     }
-    const row = node('<details class="toolcall"><summary>' + ICONS.chev +
-      '<span class="tname"></span><span class="targs"></span><span class="tms"></span></summary>' +
-      '<div class="tbody"></div></details>');
-    callOfRow.set(row, c);
-    row.querySelector(".tname").textContent = c.name;
-    let args = "";
-    try { args = JSON.stringify(c.arguments || {}); } catch (_) { args = "{}"; }
-    if (c.name === "wait") {
-      // a wait reads as what it is - how long, and what for - not as JSON
-      const a = c.arguments || {};
-      row.querySelector(".targs").textContent = humanSecs(+a.seconds || 0) + (a.reason ? " · " + a.reason : "");
-    } else {
-      row.querySelector(".targs").textContent = args === "{}" ? "" : args;
-    }
-    if (c.ok === undefined) {
-      row.classList.add("run");
-      row.querySelector(".tms").textContent = "running…";
-    } else if (c.stopped) {
-      row.classList.add("err");
-      row.querySelector(".tms").textContent = "stopped";
-    } else {
-      if (!c.ok) row.classList.add("err");
-      row.querySelector(".tms").textContent =
-        (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
-    }
-    if (callOpen.has(c)) {
-      fillCall(row, c);
-      row.open = true;
-    }
-    wrap.appendChild(row);
+    const s = addWork(r.calls.length === 1 ? callBlock(r.calls[0]) : callGroup(r), workKey(r.anchor, "call"));
+    s.calls.push(...r.calls);
+  }
+  for (const d of tail || []) {
+    if (!cur) break;   // the calls ended in prose: the answer's Thoughts stay with the answer
+    d.classList.add("rthink");
+    addThink(d, null);
+  }
+  for (const s of segs) {
+    if (s.prose) wrap.appendChild(s.prose);
+    // a lone block (one Thoughts, one call, one call group) is already one
+    // row - wrapping it in another would only add a click
+    else if (s.thoughts + s.work.filter((w) => !w.classList.contains("tlead")).length < 2) wrap.appendChild(s.work[0]);
+    else workGroup(wrap, s);
+  }
+  return wrap;
+}
+
+// One stable key object per call and slot, for a work run's open state: the
+// calls are rebuilt into fresh nodes every token, but the call objects stay.
+const workKeys = new WeakMap();
+function workKey(c, slot) {
+  let k = workKeys.get(c);
+  if (!k) workKeys.set(c, k = {});
+  return k[slot] || (k[slot] = {});
+}
+
+// A run of Thoughts and calls as ONE collapsed row. It is a toolgroup, so the
+// existing toggle plumbing (groupAnchorOf/groupOpen/setGroupOpen, the
+// pointerup handling that survives per-token rebuilds) drives it as is.
+// Collapsed by default, streaming or not; while a call in it is in flight
+// the summary says so, and that call's row is shown under the collapsed
+// group so the live step stays visible. Once it returns, the row folds in.
+function workGroup(wrap, s) {
+  const g = node('<details class="toolgroup workgroup"><summary>' + ICONS.chev +
+    '<span class="tglbl"></span><span class="tms"></span></summary>' +
+    '<div class="trows"></div></details>');
+  let running = null, failed = 0, ms = 0;
+  for (const c of s.calls) {
+    if (c.ok === undefined) running = c;
+    else if (!c.ok || c.stopped) failed++;
+    ms += c.ms || 0;
+  }
+  const n = s.calls.length, t = s.thoughts;
+  const parts = [];
+  if (n) parts.push(n + " tool call" + (n === 1 ? "" : "s"));
+  if (t) parts.push(t + " thought" + (t === 1 ? "" : "s"));
+  if (failed) parts.push(failed + " failed");
+  g.querySelector(".tglbl").textContent = (running ? "Working: " : "Worked: ") + parts.join(", ");
+  // the time is the calls' own (thinking is not timed); tenths under a
+  // minute, the way a call row reads
+  g.querySelector(".tms").textContent = running ? running.name + " running…"
+    : ms < 50 ? "" : ms < 60000 ? Math.round(ms / 100) / 10 + "s" : humanSecs(ms / 1000);
+  if (failed) g.classList.add("err");
+  const rows = g.querySelector(".trows");
+  for (const el of s.work) rows.appendChild(el);
+  // fillGroup sees rows already filled and leaves them be
+  g.__run = { calls: s.calls };
+  // (a run always starts with a call or a call's lead Thoughts: the answer's
+  // own Thoughts only ever join a run already started, so s.key is set)
+  const key = s.key;
+  groupAnchorOf.set(g, key);
+  if (groupOpen.has(key)) g.open = true;
+  wrap.appendChild(g);
+  if (running && !g.open) {
+    const peek = callRow(running);
+    peek.classList.add("tpeek");
+    wrap.appendChild(peek);
+  }
+}
+
+// The finished Thoughts blocks an answer opens with (not a live one). Left in
+// place: toolsBlock moves the ones it takes, the rest stay with the answer.
+function leadingThinks(md) {
+  const out = [];
+  for (const el of md.children) {
+    if (el.matches("details.think:not(.live)")) out.push(el);
+    else break;
+  }
+  return out;
+}
+
+// A run of consecutive calls, one collapsed row: the count and the call
+// names in the summary, the individual rows inside. A single call renders
+// exactly as before - no point wrapping one row in another.
+function callGroup(r) {
+  const anchor = r.anchor;
+  const g = node('<details class="toolgroup"><summary>' + ICONS.chev +
+    '<span class="tglbl"></span><span class="tms"></span></summary>' +
+    '<div class="trows"></div></details>');
+  const names = [];
+  for (const c of r.calls) if (names[names.length - 1] !== c.name) names.push(c.name);
+  let label = r.calls.length + " calls";
+  if (names.length <= 3) label += ": " + names.join(", ");
+  else label += " (" + names.slice(0, 2).join(", ") + ", …)";
+  g.querySelector(".tglbl").textContent = label;
+  // while any call is in flight the group says so; otherwise the slowest
+  // call's time stands for the run
+  let running = false, failed = false, ms = 0;
+  for (const c of r.calls) {
+    if (c.ok === undefined) running = true;
+    else if (!c.ok || c.stopped) failed = true;
+    else ms += c.ms || 0;
+  }
+  if (failed) g.classList.add("err");
+  if (running) {
+    g.querySelector(".tms").textContent = "running…";
+  } else if (failed) {
+    g.querySelector(".tms").textContent = humanSecs(ms / 1000);
+  } else {
+    g.querySelector(".tms").textContent = humanSecs(ms / 1000);
+  }
+  // collapsed until this person opens it: a group says what it holds in its
+  // own summary (the count, the names, "running..."), so nothing in flight is
+  // hidden by the default - only the detail is
+  groupAnchorOf.set(g, anchor);
+  g.__run = r;
+  if (groupOpen.has(anchor)) g.open = true;
+  if (g.open) fillGroup(g, r);
+  return g;
+}
+
+// The run's individual rows, filled when the group opens (fillCall already
+// skips a body that was filled before, so re-opening costs nothing).
+function fillGroup(g, r) {
+  const rows = g.querySelector(".trows");
+  if (!rows || rows.firstChild) return;
+  for (const c of r.calls) {
+    const row = callRow(c);
+    if (callOpen.has(c)) { fillCall(row, c); row.open = true; }
+    rows.appendChild(row);
     // the picture the call showed the model, so the person sees what it saw.
     // Only an inline image URI is ever put in src: it came from the server,
     // but a src is not where anything else belongs.
@@ -3382,10 +3679,65 @@ function toolsBlock(calls, loop) {
       img.alt = "What " + c.name + " showed the model";
       img.loading = "lazy";
       img.src = c.picture;
-      wrap.appendChild(img);
+      rows.appendChild(img);
     }
   }
-  return wrap;
+}
+
+// One call's row, used both bare (a run of one) and inside a group.
+function callRow(c) {
+  const row = node('<details class="toolcall"><summary>' + ICONS.chev +
+    '<span class="tname"></span><span class="targs"></span><span class="tms"></span></summary>' +
+    '<div class="tbody"></div></details>');
+  callOfRow.set(row, c);
+  row.querySelector(".tname").textContent = c.name;
+  let args = "";
+  try { args = JSON.stringify(c.arguments || {}); } catch (_) { args = "{}"; }
+  if (c.name === "wait") {
+    // a wait reads as what it is - how long, and what for - not as JSON
+    const a = c.arguments || {};
+    row.querySelector(".targs").textContent = humanSecs(+a.seconds || 0) + (a.reason ? " · " + a.reason : "");
+  } else {
+    row.querySelector(".targs").textContent = args === "{}" ? "" : args;
+  }
+  if (c.ok === undefined) {
+    row.classList.add("run");
+    row.querySelector(".tms").textContent = "running…";
+  } else if (c.stopped) {
+    row.classList.add("err");
+    row.querySelector(".tms").textContent = "stopped";
+  } else {
+    if (!c.ok) row.classList.add("err");
+    row.querySelector(".tms").textContent =
+      (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
+  }
+  if (callOpen.has(c)) {
+    fillCall(row, c);
+    row.open = true;
+  }
+  return row;
+}
+
+// A single call is its own group, so the collapsed/expanded choice lives in
+// the same place for both shapes. It starts collapsed and stays so: the row
+// itself names the call, its arguments and its state.
+function callBlock(c) {
+  if (groupOpen.has(c)) {
+    const g = node('<details class="toolgroup"><summary>' + ICONS.chev +
+      '<span class="tglbl"></span><span class="tms"></span></summary>' +
+      '<div class="trows"></div></details>');
+    g.open = true;
+    g.querySelector(".tglbl").textContent = c.name;
+    g.querySelector(".tms").textContent = c.ok === undefined ? "running…"
+      : c.stopped ? "stopped" : (c.ok ? "" : "failed · ") + Math.round((c.ms || 0) / 100) / 10 + "s";
+    if (!c.ok || c.stopped) g.classList.add("err");
+    const r = { anchor: c, calls: [c] };
+    groupAnchorOf.set(g, c);
+    g.__run = r;
+    fillGroup(g, r);
+    return g;
+  }
+  return callRow(c);
 }
 
 // A finished reply keeps only its LAST picture: history lives in this
@@ -3569,11 +3921,24 @@ function imageBlock(img) {
   return fig;
 }
 
+// One piece of the meta line: missing pieces are skipped, never printed
+// as "undefined" (a done event need not carry every one).
+function metaBits(meta) {
+  const bits = [];
+  if (meta.target) bits.push(meta.target);
+  if (typeof meta.tokens === "number") bits.push(meta.tokens + " tokens");
+  if (typeof meta.tok_per_s === "number" && meta.tok_per_s > 0) bits.push(meta.tok_per_s.toFixed(1) + " tok/s");
+  return bits;
+}
+
 function metaLine(meta) {
   if (!meta) return null;
   const span = node('<span class="meta"></span>');
   if (meta.stopped) { span.textContent = "stopped"; return span; }
-  span.textContent = meta.target + " · " + meta.tokens + " tokens · " + meta.tok_per_s + " tok/s"
+  const bits = metaBits(meta);
+  // nothing to show (an empty done event): no line at all
+  if (!bits.length && !meta.vision && !meta.loop) return null;
+  span.textContent = bits.join(" · ")
     // a DELEGATED look is worth a word in the visible line: the answer above
     // rests on a second model's report, not on this model having seen anything
     + (meta.vision ? " · saw via " + (meta.vision.model || "vision service") : "")
@@ -3644,6 +4009,9 @@ function renderMessage(m, idx, isTail) {
   if (isTail) row.classList.add("tail");
   const md = row.querySelector(".md");
   md.innerHTML = assistantHtml(m.content, false);
+  // the answer's opening Thoughts follow straight on from the last call:
+  // they go into that work run (toolsBlock) rather than below it
+  const tail = m.tools && m.tools.length ? leadingThinks(md) : null;
   // the reply is settled, so a page it contains can be shown as a page
   hydrateHtml(md, false);
   // before the sources list is attached, so only the prose is walked
@@ -3652,7 +4020,7 @@ function renderMessage(m, idx, isTail) {
   const fig = imageBlock(m.image);
   if (fig) md.insertBefore(fig, md.firstChild);
   // the calls happened BEFORE the answer, so they read above it
-  const tls = toolsBlock(m.tools);
+  const tls = toolsBlock(m.tools, undefined, tail);
   if (tls) md.insertBefore(tls, md.firstChild);
   // ...and the subagents beside them, each with what it did and reported
   const ags = agentsBlock(m.agents, false);
@@ -3751,7 +4119,9 @@ function updateStreamDOM(chat) {
     // across the rebuild (think blocks only ever get appended, so index-match).
     // The reply's own blocks only: the text before each call keeps its
     // Thoughts' state by call (leadOpen), under .toolcalls
-    const open = [...body.querySelectorAll(":scope > details.think")].map((d) => d.open);
+    // (the reply's opening Thoughts may sit inside the last work run, marked
+    // .rthink - they come first in the reply, so document order still matches)
+    const open = [...body.querySelectorAll("details.think.rthink, :scope > details.think")].map((d) => d.open);
     body.innerHTML = assistantHtml(s.reply, true);
     [...body.querySelectorAll(":scope > details.think")].forEach((d, i) => { if (open[i]) d.open = true; });
     hydrateHtml(body, true);
@@ -3768,7 +4138,9 @@ function updateStreamDOM(chat) {
   // show it immediately rather than making the user wait for the sentence
   const fig = imageBlock(s.image);
   if (fig) body.insertBefore(fig, body.firstChild);
-  const tls = toolsBlock(s.tools, s.loop);
+  // finished Thoughts after the last call join its work run; a live one
+  // ("Thinking…") stays out in the open as the turn's progress
+  const tls = toolsBlock(s.tools, s.loop, s.reply && s.tools && s.tools.length ? leadingThinks(body) : null);
   if (tls) body.insertBefore(tls, body.firstChild);
   const ags = agentsBlock(s.agents, true, agOpen);
   if (ags) body.insertBefore(ags, tls ? tls.nextSibling : body.firstChild);
@@ -3794,30 +4166,50 @@ function updateStreamDOM(chat) {
 // across the rebuild (think blocks only ever get appended, and the sources
 // disclosure sits after them). pointercancel means the browser claimed the
 // gesture (touch scroll); a mouse drag is distance-filtered.
-const TOGGLES = "details.think, details.sources, details.agent";
-const TOGGLE_SUMMARIES = "details.think > summary, details.sources > summary, details.agent > summary";
+const TOGGLES = "details.think, details.sources, details.agent, details.toolgroup";
+const TOGGLE_SUMMARIES = "details.think > summary, details.sources > summary, details.agent > summary, details.toolgroup > summary";
 // A tool call's row is found again by its CALL rather than by index: a new
 // call can land between the press and the release, and a subagent's calls
 // sit among the parent's.
 const CALL_SUMMARY = "details.toolcall > summary";
-let pressedThink = -1, pressedCall = null, pressedX = 0, pressedY = 0;
+// A group's open state is remembered by its ANCHOR call, the same way a
+// call's row is remembered by the call - the run is rebuilt every token, but
+// the anchor call object is stable.
+const GROUP_SUMMARY = "details.toolgroup > summary";
+const groupAnchorOf = new WeakMap();
+let pressedThink = -1, pressedCall = null, pressedGroup = null, pressedX = 0, pressedY = 0;
 log.addEventListener("pointerdown", (e) => {
-  const s = e.button === 0 ? e.target.closest(TOGGLE_SUMMARIES) : null;
+  if (e.button !== 0) { pressedThink = -1; pressedCall = null; pressedGroup = null; return; }
+  // innermost first: a call row inside an open group toggles its row, not
+  // the group behind it
+  const gs = e.target.closest(GROUP_SUMMARY);
+  const cs = e.target.closest(CALL_SUMMARY);
+  pressedGroup = gs && !(cs && cs.parentElement.closest("details.toolgroup") === gs.parentElement)
+    ? groupAnchorOf.get(gs.parentElement) || null : null;
+  const s = e.target.closest(TOGGLE_SUMMARIES) && !pressedGroup ? e.target.closest(TOGGLE_SUMMARIES) : null;
   pressedThink = s ? [...log.querySelectorAll(TOGGLES)].indexOf(s.parentElement) : -1;
-  const cs = e.button === 0 ? e.target.closest(CALL_SUMMARY) : null;
   pressedCall = cs ? callOfRow.get(cs.parentElement) || null : null;
   pressedX = e.clientX; pressedY = e.clientY;
 });
-log.addEventListener("pointercancel", () => { pressedThink = -1; pressedCall = null; });
+log.addEventListener("pointercancel", () => { pressedThink = -1; pressedCall = null; pressedGroup = null; });
 log.addEventListener("pointerup", (e) => {
-  const i = pressedThink, c = pressedCall;
-  pressedThink = -1; pressedCall = null;
+  const i = pressedThink, c = pressedCall, g = pressedGroup;
+  pressedThink = -1; pressedCall = null; pressedGroup = null;
   if (Math.hypot(e.clientX - pressedX, e.clientY - pressedY) > 8) return;
+  if (g) { setGroupOpen(g, !groupOpen.has(g)); return; }
   if (c) { setCallOpen(c, !callOpen.has(c)); return; }
   if (i < 0) return;
   const d = log.querySelectorAll(TOGGLES)[i];
   if (d) d.open = !d.open;
 });
+function setGroupOpen(anchor, open) {
+  if (open) groupOpen.add(anchor); else groupOpen.delete(anchor);
+  for (const g of log.querySelectorAll("details.toolgroup")) {
+    if (groupAnchorOf.get(g) !== anchor) continue;
+    if (open) fillGroup(g, g.__run);
+    g.open = open;
+  }
+}
 function setCallOpen(c, open) {
   if (open) callOpen.add(c); else callOpen.delete(c);
   for (const row of log.querySelectorAll("details.toolcall")) {
@@ -3831,6 +4223,12 @@ function setCallOpen(c, open) {
 log.addEventListener("toggle", (e) => {
   const lc = callOfLead.get(e.target);
   if (lc) { if (e.target.open) leadOpen.add(lc); else leadOpen.delete(lc); return; }
+  const anchor = groupAnchorOf.get(e.target);
+  if (anchor) {
+    if (e.target.open) { groupOpen.add(anchor); fillGroup(e.target, e.target.__run); }
+    else groupOpen.delete(anchor);
+    return;
+  }
   const c = callOfRow.get(e.target);
   if (!c) return;
   if (e.target.open) { callOpen.add(c); fillCall(e.target, c); } else callOpen.delete(c);
@@ -3841,7 +4239,7 @@ log.addEventListener("toggle", (e) => {
 log.addEventListener("click", (e) => {
   // pointer toggles are handled on pointerup above - cancel the native summary
   // toggle so it can't double-fire; keyboard activation (detail 0) stays native
-  if (e.detail && e.target.closest(TOGGLE_SUMMARIES + ", " + CALL_SUMMARY)) { e.preventDefault(); return; }
+  if (e.detail && e.target.closest(TOGGLE_SUMMARIES + ", " + CALL_SUMMARY + ", " + GROUP_SUMMARY)) { e.preventDefault(); return; }
   const cc = e.target.closest("[data-copy-code]");
   if (cc) {
     const code = cc.closest(".code").querySelector("pre code");
@@ -4702,7 +5100,7 @@ async function run(chat) {
     // prior assistant turns go back WITHOUT their <think> blocks - the
     // reasoning-model convention (and it keeps the context window for content)
     const payload = buildPayload(chat);
-    const res = await fetch("chat", {
+    const res = await chatFetch("chat", {
       method: "POST",
       // the chat's Enclave session key rides along only here, to this app's
       // own origin, only while the session is live (sessHeaders), and only
@@ -4816,7 +5214,7 @@ async function run(chat) {
             toolCalls = toolCalls || [];
             const call = { name: d.tool.name, arguments: d.tool.arguments, before: leadIn(reply) };
             if (call.before && chat.id === state.currentId
-                && document.querySelector("#streambody > details.think[open]")) leadOpen.add(call);
+                && document.querySelector("#streambody > details.think[open], #streambody details.think.rthink[open]")) leadOpen.add(call);
             toolCalls.push(call);
             chat.streaming.tools = toolCalls;
             // where the loop stands: the step counter and the clock
@@ -4901,6 +5299,10 @@ async function run(chat) {
     if (!sawDone) throw new Error("The stream ended before the response finished. The instance likely restarted. Try again.");
     for (const a of agents || []) keepLastPicture(a.tools);
     chat.messages.push({ role: "assistant", content: reply, meta, sources, image: genImage, tools: keepLastPicture(toolCalls), agents });
+    // why a reply stopped short, when the engine says: a loop-guard stop otherwise reads as a random cut-off
+    // (notices are shown, never sent back to the model: buildPayload keeps user/assistant turns only)
+    const stopNote = stopReasonNote(meta);
+    if (stopNote) chat.messages.push({ role: "notice", content: stopNote });
     finished = true;
   } catch (e) {
     const err = (ctl.signal.aborted && ctl.signal.reason) || e;
@@ -5362,6 +5764,137 @@ function attStatusLine(cls, text) {
   status.querySelector("span").textContent = text;
 }
 
+// A guest started with `enclave run` on this machine has no platform record to
+// ask, but its front signs a fresh report on request and the local proxy that
+// serves this page checked one before it served anything. So: ask the proxy for
+// its verdict, fetch a report of our own with a nonce of our own, and check in
+// here what the bytes allow without AMD's certificates - the nonce and app the
+// report data binds, and that its key is the one the proxy pinned.
+async function sha256(...parts) {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+}
+// MANY CHATS AT ONCE. A browser opens at most six HTTP/1.1 connections to a site, and a chat holds one open for its
+// whole streamed answer, so behind a plain-http origin (enclave run's local proxy) a seventh chat at once waited inside
+// the browser - unsent, "Preparing..." - until an older one finished. The local proxy carries requests over one
+// WebSocket instead (/.well-known/enclave-connect/mux, cli/connect.mjs), which that limit does not count; elsewhere
+// (no proxy there) the first attempt fails and every request goes by fetch as before.
+const MUX_PATH = "/.well-known/enclave-connect/mux";
+let muxWs = null, muxOpening = null, muxBroken = false, muxSeq = 0;
+const muxCalls = new Map();
+function muxOpen() {
+  if (muxWs && muxWs.readyState === 1) return Promise.resolve(muxWs);
+  if (muxOpening) return muxOpening;
+  muxOpening = new Promise((resolve, reject) => {
+    let ws;
+    try { ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + MUX_PATH); }
+    catch (e) { muxOpening = null; return reject(e); }
+    ws.binaryType = "arraybuffer";
+    const t = setTimeout(() => { try { ws.close(); } catch (_) {} }, 4000);
+    ws.onopen = () => { clearTimeout(t); muxWs = ws; muxOpening = null; resolve(ws); };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      clearTimeout(t);
+      if (muxWs !== ws) { muxOpening = null; reject(new Error("no request mux here")); return; }
+      muxWs = null;
+      for (const c of muxCalls.values()) c.fail(new Error("the connection to the local proxy closed"));
+      muxCalls.clear();
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") {
+        const v = new DataView(ev.data), id = v.getUint32(0, true), c = muxCalls.get(id);
+        if (c) c.chunk(new Uint8Array(ev.data, 4));
+        return;
+      }
+      let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+      const c = muxCalls.get(m.id);
+      if (!c) return;
+      if (m.status !== undefined) c.head(m.status, m.headers || {});
+      else if (m.end) { muxCalls.delete(m.id); c.end(); }
+      else if (m.error) { muxCalls.delete(m.id); c.fail(new Error(m.error)); }
+    };
+  });
+  return muxOpening;
+}
+async function chatFetch(path, init) {
+  if (!muxBroken) {
+    let ws = null;
+    try { ws = await muxOpen(); } catch (_) { muxBroken = true; }
+    if (ws) {
+      const url = new URL(path, document.baseURI);
+      const id = ++muxSeq;
+      return await new Promise((resolve, reject) => {
+        let ctrl;
+        const body = new ReadableStream({ start(c) { ctrl = c; }, cancel() { try { ws.send(JSON.stringify({ id, cancel: true })); } catch (_) {} muxCalls.delete(id); } });
+        let headed = false;
+        muxCalls.set(id, {
+          head: (status, headers) => { headed = true; resolve(new Response(body, { status, headers })); },
+          chunk: (b) => { try { ctrl.enqueue(b); } catch (_) {} },
+          end: () => { try { ctrl.close(); } catch (_) {} },
+          fail: (e) => { if (!headed) reject(e); else try { ctrl.error(e); } catch (_) {} },
+        });
+        const sig = init && init.signal;
+        if (sig) {
+          const abort = () => {
+            try { ws.send(JSON.stringify({ id, cancel: true })); } catch (_) {}
+            muxCalls.delete(id);
+            const e = sig.reason instanceof Error ? sig.reason : new DOMException("aborted", "AbortError");
+            if (!headed) reject(e); else try { ctrl.error(e); } catch (_) {}
+          };
+          if (sig.aborted) return abort();
+          sig.addEventListener("abort", abort, { once: true });
+        }
+        const headers = {};
+        new Headers((init && init.headers) || {}).forEach((v, k) => { headers[k] = v; });
+        ws.send(JSON.stringify({ id, method: (init && init.method) || "GET", path: url.pathname + url.search, headers,
+          body: init && typeof init.body === "string" ? init.body : undefined }));
+      });
+    }
+  }
+  return fetch(path, init);
+}
+
+async function loadLocalAtt() {
+  const vr = await fetch("/.well-known/enclave-connect", { cache: "no-store" });
+  const verdict = vr.ok ? await vr.json().catch(() => null) : null;
+  if (!verdict || !verdict.ok) return null;
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const doc = await (await fetch("/.well-known/enclave-attestation?nonce=" + hexOf(nonce), { cache: "no-store" })).json();
+  const snp = parseSnp(b64Bytes(doc.report || ""));
+  const L = { local: true, verdict, doc, snp, subtle: !!crypto.subtle, web: null, webError: null, gpuAtt: null };
+  // the GPU's own attestation, where its card has a confidential-computing mode: NVML evidence over a nonce of this
+  // page's, verified by the enclave CLI against NVIDIA's pinned roots and reference measurements
+  try {
+    const gn = crypto.getRandomValues(new Uint8Array(32));
+    const role = state.shield && state.shield.on === false ? "plain" : "masked";
+    const gr = await fetch("/.well-known/enclave-connect/gpu?role=" + role + "&nonce=" + hexOf(gn), { cache: "no-store" });
+    if (gr.ok) L.gpuAtt = await gr.json();
+  } catch (_) {}
+  // The whole check, in this browser: the enclave CLI carries AMD's chains (pinned ARK) and hands them over with this
+  // chip's VCEK and AMD's CRL; Enclave's own web verifier (the same code as the site's) judges the report against them.
+  if (!crypto.subtle) { L.webError = "this page is not a secure context (plain http on a LAN address), so WebCrypto is unavailable here"; return L; }
+  try {
+    const col = verdict.collateral || {};
+    const V = await import(new URL(col.verifier || "/.well-known/enclave-connect/verifier.js", location.origin).href);
+    const key = b64Bytes(doc.transportKey || "");
+    const F = ["name", "version", "execution", "targetIsa", "hostIsa", "cpuFeatures", "wx", "cache"];
+    const id = {}; for (const k of [...F].sort()) id[k] = (doc.runtime || {})[k];
+    const enc = new TextEncoder();
+    const rid = await sha256(enc.encode(JSON.stringify(id)));
+    const binding = await sha256(enc.encode("enclave-bind-v2\n"), key, nonce, rid);
+    const collateral = V.memoryCollateral({ chains: { [col.product]: col.chainPem }, vceks: { [col.product]: b64Bytes(col.vcek) },
+      crls: col.crl ? { [col.product]: b64Bytes(col.crl) } : {} }, "the enclave CLI on this machine");
+    L.keyPinned = hexOf(await sha256(key)) === verdict.spkiSha256;
+    L.web = await V.verifyEvidenceWeb(doc, {
+      policy: { snp: { allowedMeasurements: [verdict.expected.measurement], minTcb: col.minTcb || undefined, crl: col.crl ? "required" : "none" } },
+      context: { transportKeySpki: key, nonce, expectedBinding: binding, expectedAppId: hexBytesOf(verdict.expected.appId) },
+      collateral });
+  } catch (e) { L.webError = e.message || String(e); }
+  return L;
+}
+const hexBytesOf = (h) => new Uint8Array((String(h).match(/../g) || []).map((x) => parseInt(x, 16)));
+
 async function loadAtt() {
   const r = await fetch("attestation", { headers: { accept: "application/json" } });
   const d = await r.json().catch(() => null);
@@ -5384,7 +5917,9 @@ async function loadAtt() {
 
 async function openAtt() {
   attOverlay.classList.add("open");
+  syncAttShield();
   $("attClose").focus();
+  if (attLoaded && attLoaded.local) { attLoaded = null; }   // a local proof is re-fetched with a fresh nonce each time
   if (attLoaded) return renderAtt(attLoaded.d, attLoaded.snp, attLoaded.from);
   // One neutral line while the fetch is in flight. It deliberately does NOT
   // branch on the hostname any more: a custom domain is a supported setup, the
@@ -5397,7 +5932,12 @@ async function openAtt() {
     : "Reading this deployment's hardware report…");
   $("attBody").innerHTML = '<p class="att-spin">Fetching the quote…</p>';
   try {
-    attLoaded = await loadAtt();
+    attLoaded = await loadAtt().catch(async (e) => {
+      const l = await loadLocalAtt().catch(() => null);
+      if (l) return l;
+      throw e;
+    });
+    if (attLoaded.local) return renderLocalAtt(attLoaded);
     const { d, snp } = attLoaded;
     const tls = (d.tlsKeyFingerprint || "").replace(/^sha256:/, "");
     // Three separate claims, and only the ones the bytes support get made: a
@@ -5432,6 +5972,226 @@ async function openAtt() {
     fine.appendChild(a);
   }
 }
+// Two attestations, one per place your turn is computed: the CPU (the enclave VM) and the GPU. Each section is blue
+// while Shield is on and red while it is off, because with Shield off the turn leaves the attested VM for the host's card.
+function shieldTone() { return state.shield && state.shield.on === false ? "exposed" : "shield"; }
+// a section heading's pill, as enclave.host draws a pool: the word names it, the colour says what backs it
+function attPill(sec, cls, text, title) {
+  const h = sec.querySelector("h3"); if (!h) return;
+  const p = document.createElement("span"); p.className = "att-pill " + cls; p.textContent = text; if (title) p.title = title;
+  h.prepend(p);
+}
+function renderLocalAtt(L) {
+  const { verdict, doc, snp, web } = L;
+  const on = shieldTone() === "shield";
+  const passed = web && (web.status === "verified" || web.status === "limited") && L.keyPinned;
+  $("attOverlay").querySelector(".api-card").classList.add("local");
+  const arr = (x) => Array.isArray(x) ? x : x ? [x] : [];
+  const masked = arr((verdict.gpu || {}).masked), plain = arr((verdict.gpu || {}).plain);
+  const cards = on ? masked : plain;
+  // each card's own attestation, by UUID; the panel is a TEE only when every card serving this mode verified
+  const atts = new Map(((L.gpuAtt && L.gpuAtt.cards) || []).map((a) => [a.uuid, a]));
+  const okCard = (c) => { const a = atts.get(c.uuid); return !!(a && a.verdict && a.verdict.status === "verified"); };
+  // the fabric between them: every NVSwitch on the host attested, and the cards' NVLinks end exactly on those switches
+  const sws = (L.gpuAtt && L.gpuAtt.switches) || [], topo = L.gpuAtt && L.gpuAtt.topology;
+  const swOk = (x) => !!(x.verdict && x.verdict.status === "verified");
+  const fabricOk = sws.length ? sws.every(swOk) && !!topo && topo.status === "verified" : !topo || topo.status === "verified";
+  // NVLink bridges (cards linked with no switch): both ends attested at best, the link itself only the host's word, so a
+  // bridged set never reads TEE; a refused link map fails the fabric outright
+  const br = L.gpuAtt && L.gpuAtt.bridges;
+  const bridged = !!(br && br.status === "limited"), bridgeBad = !!(br && br.status === "rejected");
+  const tee = cards.length > 0 && cards.every(okCard) && fabricOk && !bridged && !bridgeBad;
+  const cardName = (c) => c && c.name ? "NVIDIA " + c.name.replace(/^NVIDIA\s+/i, "") : "GPU";
+  const cardsName = (list) => !list.length ? "no card" : list.length === 1 ? cardName(list[0])
+    : list.every((c) => c.name === list[0].name) ? list.length + " × " + cardName(list[0]) : list.length + " cards";
+  if (!passed) attStatusLine("warn", "The enclave's report did not fully verify in this browser: " + (L.webError || (web && web.reasons && web.reasons.at(-1)) || "unknown"));
+  else if (!on) attStatusLine("warn", "Shield is off: the CPU enclave is verified, but your turns are computed unmasked on the host's GPU");
+  else attStatusLine("ok", tee ? "Verified: the CPU enclave and the GPU both attested" : "Verified: the CPU enclave attested, and Shield masks everything the GPU sees");
+
+  const body = $("attBody");
+  body.innerHTML = "";
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const short = (h) => !h ? null : h.length > 28 ? h.slice(0, 14) + "…" + h.slice(-8) : h;
+  // key/value pairs, two to a row; a hash shows shortened, whole on hover, and copies on click
+  const kv = (pairs) => {
+    const dl = el("dl", "att-kv");
+    for (const [k, v, how] of pairs) {
+      if (v == null || v === "") continue;
+      dl.appendChild(el("dt", null, k));
+      const dd = el("dd", how === "mono" || how === "mono wide" ? how : how || null);
+      if (v instanceof Node) dd.appendChild(v);
+      else if (how && how.startsWith("mono")) { dd.textContent = short(v); dd.title = v + "  (click to copy)"; dd.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(v)); }
+      else { dd.textContent = v; dd.title = v; }
+      dl.appendChild(dd);
+    }
+    return dl;
+  };
+  const panel = (tone, pillText, pillTitle, name, extra) => {
+    const p = el("div", "att-panel " + tone);
+    const h = el("div", "att-panel-head");
+    const pill = el("span", "att-pill " + tone, pillText); pill.title = pillTitle;
+    h.append(pill, el("span", "name", name));
+    if (extra) h.appendChild(extra);
+    p.appendChild(h);
+    return p;
+  };
+  const how = (summary, items) => {
+    const d = el("details"); d.appendChild(el("summary", null, summary));
+    for (const t of items) d.appendChild(typeof t === "string" ? el("p", null, t) : t);
+    return d;
+  };
+  const list = (lines) => { const ul = el("ul", "att-reasons"); for (const t of lines) ul.appendChild(el("li", null, t)); return ul; };
+
+  // --- the GPUs, with the one switch that decides which cards serve your turns and whether they see them masked
+  const seg = el("div", "seg");
+  for (const t of ["on", "off"]) {
+    const b = el("button", (on ? "on" : "off") === t ? "on" : "", t); b.type = "button";
+    b.title = t === "on" ? "Shield on: the GPUs only see one-time-masked numbers" : "Shield off: plain GPU inference, the host can see the conversation";
+    b.addEventListener("click", () => flipShield(t === "on", seg));
+    seg.appendChild(b);
+  }
+  const sh = el("span", null, "Shield"); sh.style.fontSize = "12px"; sh.style.color = "var(--text-3)";
+  const ctl = el("span"); ctl.style.display = "flex"; ctl.style.alignItems = "center"; ctl.style.gap = "7px"; ctl.append(sh, seg);
+  const gtone = tee ? "tee" : on ? "shield" : "exposed";
+  const many = cards.length > 1;
+  const gp = panel(gtone, tee ? "tee gpu" : on ? "gpu" : "unmasked gpu",
+    tee ? "NVIDIA confidential computing: every card's own attestation report verified"
+      : on ? "Enclave Shield: masked GPU offload. The GPUs remain outside the confidential boundary."
+      : "Shield off: these cards compute on your conversation unmasked, outside the confidential boundary.",
+    (many ? "GPUs · " : "GPU · ") + cardsName(cards), ctl);
+  gp.id = "attGpuSec";
+  gp.appendChild(el("p", "say", tee
+    ? (on ? `${many ? "Every card" : "The card"} attested itself to the CLI, and Shield masks everything ${many ? "they compute" : "it computes"} on.`
+          : `${many ? "Every card" : "The card"} attested itself to the CLI, but Shield is off: ${many ? "they compute" : "it computes"} on your conversation in the clear.`)
+    : on ? `Shield is on: ${many ? "each card" : "the card"} only ever sees one-time-masked numbers, never your conversation. The masking is done inside the CPU enclave below.`
+    : "Shield is off: your turns go unmasked to the host's inference engine, and the host machine and " + (many ? "these cards" : "this card") + " can see the conversation."));
+  if (!on) {
+    const c = el("p", "att-warn-line", "Turn Shield on to secure the GPU: your turns then go to " + cardsName(masked) +
+      " under one-time masks, computed and unmasked inside the attested enclave. Slower, but no GPU sees your conversation.");
+    gp.appendChild(c);
+  }
+  // one row per card: what it is and what it proved
+  const ccOf = (a) => !a ? "not read" : a.cc ? "CC on" + (a.state && a.state.environment !== 2 ? " (not production)" : "") + (a.state && a.state.devtools ? " (devtools)" : "") : "CC off";
+  const tbl = el("div", "att-cards");
+  for (const c of cards) {
+    const a = atts.get(c.uuid), v = a && a.verdict, ok = okCard(c);
+    const row = el("div", "att-card");
+    const st = el("span", "att-card-st " + (ok ? "tee" : on ? "shield" : "exposed"), ok ? "attested" : on ? "masked" : "unmasked");
+    st.title = ok ? "this card's NVIDIA CC report verified" : (v ? "CC report: " + v.status + " - " + (v.reasons || []).at(-1) : (a && a.reason) || "no CC report");
+    const id = el("span", "att-card-id", short(c.uuid)); id.title = c.uuid + "  (click to copy)"; id.style.cursor = "copy";
+    id.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(c.uuid));
+    row.append(st, el("span", "att-card-name", many ? cardName(c) : ""), id,
+      el("span", "att-card-meta", [ (v && v.claims && v.claims.driverVersion) || c.driver, c.memoryMiB ? Math.round(c.memoryMiB / 1024) + " GB" : null, ccOf(a) ].filter(Boolean).join(" · ")));
+    tbl.appendChild(row);
+  }
+  if (!cards.length) tbl.appendChild(el("div", "att-card", "no card is configured for this mode"));
+  for (const x of sws) {
+    const ok = swOk(x), v = x.verdict || {};
+    const row = el("div", "att-card");
+    const st = el("span", "att-card-st " + (ok ? "tee" : "exposed"), ok ? "attested" : "unverified");
+    st.title = (v.reasons || []).at(-1) || "";
+    const id = el("span", "att-card-id", short(x.uuid)); id.title = x.uuid;
+    row.append(st, el("span", "att-card-name", "NVSwitch"), id, el("span", "att-card-meta",
+      [v.claims && v.claims.bios && "BIOS " + v.claims.bios, (x.tnvl & 1) && (x.tnvl & 2) ? "TNVL locked" : x.tnvl >= 0 ? "TNVL off" : null].filter(Boolean).join(" · ")));
+    tbl.appendChild(row);
+  }
+  if (br && br.status !== "none") {
+    const byU = new Map(cards.map((c) => [c.uuid, c]));
+    for (const pr of (br.pairs || [])) {
+      const row = el("div", "att-card");
+      const st = el("span", "att-card-st shield", "host-stated");
+      st.title = "both cards attested; the bridge has no attestation of its own, and the link is the host driver's statement";
+      row.append(st, el("span", "att-card-name", "NVLink bridge"),
+        el("span", "att-card-id", short((byU.get(pr.a) || {}).uuid || pr.a) + " ↔ " + short((byU.get(pr.b) || {}).uuid || pr.b)),
+        el("span", "att-card-meta", pr.links + " link" + (pr.links === 1 ? "" : "s") + " · both ends attested"));
+      tbl.appendChild(row);
+    }
+    if (bridgeBad) {
+      const row = el("div", "att-card");
+      row.append(el("span", "att-card-st exposed", "refused"), el("span", "att-card-name", "NVLink links"), el("span", "att-card-id", ""),
+        el("span", "att-card-meta", (br.reasons || []).at(-1) || ""));
+      tbl.appendChild(row);
+    }
+  }
+  if (topo || sws.length) {
+    const row = el("div", "att-card");
+    const ok = fabricOk;
+    const st = el("span", "att-card-st " + (ok ? "tee" : "exposed"), ok ? "attested" : "unverified");
+    const why = topo ? (topo.reasons || []).at(-1) : "the switches attested, but no card reported its links";
+    row.append(st, el("span", "att-card-name", "NVLink fabric"), el("span", "att-card-id", ""), el("span", "att-card-meta", ok ? (sws.length ? sws.length + " switches, every link accounted for" : "no NVSwitch links") : "see below"));
+    st.title = why;
+    tbl.appendChild(row);
+  }
+  gp.appendChild(tbl);
+  const passedCards = cards.filter(okCard);
+  gp.appendChild(how("how this was checked", [
+    "Each card attests on its own: the enclave CLI reads that card's SPDM measurement report over this page's nonce and checks its certificate chain to NVIDIA's Device Identity CA, the report's signature, and every measurement against NVIDIA's reference values for its driver and VBIOS (signed under NVIDIA's CoRIM root; both roots are pinned in the CLI), and asks NVIDIA's OCSP responder whether any of those certificates is revoked. The host's NVSwitches attest the same way (NSCQ: each switch's report, chain and BIOS reference measurements, and locked trusted-NVLink mode), and the fabric check requires every card's NVLinks to end on exactly the attested switches and every switch to report exactly the attested cards. The panel turns TEE only when every card serving this mode" + (sws.length ? ", every switch and the fabric" : "") + " pass" + (cards.length ? ` (${passedCards.length} of ${cards.length} cards here${sws.length ? `, ${sws.filter(swOk).length} of ${sws.length} switches` : ""})` : "") + ". Revocation: every certificate of every chain (attestation and reference-measurement signing) is checked with NVIDIA's OCSP responder over a fresh nonce; a revoked certificate fails the card, and a responder that cannot be reached leaves it short of TEE." + (L.gpuAtt && L.gpuAtt.switchReason ? " NVSwitches: " + L.gpuAtt.switchReason + "." : ""),
+    "A card without CC mode has no report: there the protection is the Shield masking, done by code inside the CPU-attested enclave, and the card's name, UUID and driver are the host's own statement (nvidia-smi).",
+    ...cards.flatMap((c) => { const a = atts.get(c.uuid); return a && a.verdict && a.verdict.reasons ? [el("p", null, cardName(c) + " " + short(c.uuid) + ": " + a.verdict.status), list(a.verdict.reasons)] : []; }),
+    ...sws.flatMap((x) => x.verdict && x.verdict.reasons ? [el("p", null, "NVSwitch " + short(x.uuid) + ": " + x.verdict.status), list(x.verdict.reasons)] : []),
+    ...(topo ? [el("p", null, "NVLink fabric: " + topo.status), list(topo.reasons || [])] : []),
+    ...(br && br.status !== "none" ? [el("p", null, "NVLink bridges: " + br.status), list(br.reasons || []),
+      "A bridged pair is never shown as TEE: the bridge is a passive part with nothing to attest, and NVIDIA's evidence does not bind a GPU to the card at the other end, so which cards are bridged is the host's word. What is checked is that both ends attested, that they agree about the link from both sides, and that no link leads outside these cards."] : []),
+  ]));
+  body.appendChild(gp);
+
+  // --- the CPU: a hardware TEE whatever Shield does
+  const p = snp && snp.policy;
+  const cp = panel(passed ? "tee" : "exposed", passed ? "tee cpu" : "unverified cpu",
+    passed ? "AMD SEV-SNP confidential VM: this browser verified a fresh hardware report" : "the hardware report did not verify in this browser",
+    "CPU · AMD SEV-SNP" + (verdict.product ? " · EPYC (" + verdict.product + ")" : ""),
+    web ? attChips([[web.status + " in this browser", passed ? "ok" : "bad"]]) : null);
+  cp.id = "attCpuSec";
+  cp.appendChild(el("p", "say", on ? "Your turns are computed inside this VM, which drives the masked GPU offload above."
+    : "This VM is verified, but with Shield off your turns are computed outside it, on the host's GPU."));
+  cp.appendChild(kv([
+    ["measurement", snp && snp.measurement, "mono"], ["app id", doc.appSha256, "mono"],
+    ["policy", p ? attChips([[p.debug ? "debug on" : "no debug", p.debug ? "bad" : "ok"], [p.migrateMa ? "migration agent" : "no migration", p.migrateMa ? "bad" : "ok"]]) : null],
+    ["TCB", snp ? `bl ${snp.currentTcb.boot} · tee ${snp.currentTcb.tee} · snp ${snp.currentTcb.snp} · µc ${snp.currentTcb.ucode}` : null],
+    ["runtime", doc.runtime ? [doc.runtime.name, doc.runtime.version, "W^X " + doc.runtime.wx].join(" ") : null], ["pinned key", verdict.spkiSha256, "mono"],
+  ]));
+  cp.appendChild(how("how this was checked", ["This browser fetched a fresh report with its own nonce and verified it with Enclave's web verifier: the AMD chain from this chip's VCEK to AMD's root (the chains ship in the enclave CLI, each root pinned by SHA-256), AMD's revocation list, the report's signature, the guest policy, the binding to this nonce, key and runtime, and the app and measurement this machine built with enclave run. The CLI's proxy checked the same before serving this page.", ...(web && web.reasons ? [list(web.reasons)] : [])]));
+  body.appendChild(cp);
+
+  $("attFine").textContent = "Run locally with enclave run: no platform deployment or public ledger entry. Checked " + new Date().toLocaleTimeString() + ".";
+}
+// a Shield flip from inside the popup: change it, then show both attestations again (the card serving turns changes)
+async function flipShield(on, seg) {
+  if (!state.shield || !!state.shield.on === on) return;
+  const all = $("attBody").querySelectorAll("button"); all.forEach((x) => { x.disabled = true; });
+  try { await setShield(on); attLoaded = null; await openAtt(); }
+  catch (err) { pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000); all.forEach((x) => { x.disabled = false; }); }
+}
+// One way to change Shield, for the model menu and the popup alike: ask the guest, keep the choice in this browser
+async function setShield(on) {
+  const res = await fetch("/.well-known/enclave-shield", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ on }) });
+  if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
+  state.shield = await res.json();
+  pref("llmchat-shield", state.shield.on ? "on" : "off");
+  pill("ok", ICONS.check, state.shield.on
+    ? " Shield on - masked GPU offload"
+    : state.shield.off === "gpu"
+      ? " Shield off - plain GPU, the host can see this conversation"
+      : " Shield off - computing on the enclave's CPUs", 5000);
+}
+// the popup's own switch: changing it re-reads both attestations, since which card serves the turn changes with it
+function syncAttShield() {
+  const row = $("attShield");
+  row.hidden = !state.shield;
+  if (!state.shield) return;
+  row.querySelectorAll("button").forEach((b) => b.classList.toggle("on", (b.dataset.on === "1") === !!state.shield.on));
+  $("attShieldHint").textContent = state.shield.on ? "masked GPU offload"
+    : state.shield.off === "gpu" ? "plain GPU: the host can see this conversation" : "computed on the enclave's CPUs";
+}
+$("attShield").querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
+  const on = b.dataset.on === "1";
+  if (!state.shield || !!state.shield.on === on) return;
+  $("attShield").querySelectorAll("button").forEach((x) => { x.disabled = true; });
+  try { await setShield(on); syncAttShield(); attLoaded = null; await openAtt(); }
+  catch (err) { pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000); }
+  finally { $("attShield").querySelectorAll("button").forEach((x) => { x.disabled = false; }); }
+}));
 function closeAtt() { attOverlay.classList.remove("open"); }
 $("attBtn").addEventListener("click", openAtt);
 $("attClose").addEventListener("click", closeAtt);
@@ -6442,11 +7202,14 @@ function switchesForWarm() {
   if (anyToolsOn() && state.loopOn) o.loop = true;
   return o;
 }
+// The groups switched ON, named: `{"on": [...]}` offers exactly those (lib.rs group_on). `{"off": [...]}` would leave
+// every unnamed group at the deployment's default, so a group whose default is off (the machine tool) stayed off
+// however its switch was set.
 function toolsField() {
   const gs = toolGroups();
   if (!gs.length) return undefined;
-  const off = gs.filter((g) => !groupOn(g.name)).map((g) => g.name);
-  return off.length === gs.length ? false : { off };
+  const on = gs.filter((g) => groupOn(g.name)).map((g) => g.name);
+  return on.length ? { on } : false;
 }
 // the three older fields the rest of the page still reads, derived
 function syncGroups() {
@@ -6492,7 +7255,20 @@ function groupTitles(g) {
           "never call " + g.label.toLowerCase() + "; nothing goes to it"];
 }
 
+// The header shows the user-friendly label the menu shows - never the raw
+// file name - and follows state.model wherever it ends up: initial
+// selection, warmup fallback to a larger model, or a manual switch.
+function modelFriendly(name) {
+  if (!name) return "server default";
+  const m = state.models.find((x) => x.name === name);
+  return (m && m.label) || name;
+}
+function syncModelLabel() {
+  modelLabel.textContent = modelFriendly(state.model);
+}
+
 function renderModelMenu() {
+  syncModelLabel();   // one source of truth for the header label
   modelMenu.innerHTML = "";
   modelMenu.appendChild(node('<div class="menu-label">Model</div>'));
   const entries = state.models.length
@@ -6534,7 +7310,7 @@ function renderModelMenu() {
       const was = state.model;
       state.model = m.name || "";
       pref("llmchat-model", state.model);
-      modelLabel.textContent = m.label || m.name || "server default";
+      syncModelLabel();
       renderModelMenu();
       closeModelMenu();
       // switching to a text-only model with pictures waiting: say so now
@@ -6572,6 +7348,41 @@ function renderModelMenu() {
     seg.querySelector(".seg").appendChild(b);
   }
   modelMenu.appendChild(seg);
+  // Shield off switch, only where the guest offers one (a local run started
+  // with Shield: /.well-known/enclave-shield answers). On: the model's matrix
+  // products go to the graphics card under one-time masks. Off: where the guest
+  // has a plain engine on the host ("off":"gpu") new turns run there, unmasked
+  // and fast, and the host can see them; otherwise everything is computed on
+  // the enclave's own CPUs and the card sees nothing - slower. The
+  // setting is the guest's and is read back from it; this browser also keeps
+  // the last choice made here, and puts it back when it finds a guest that
+  // started over (a fresh guest always starts with Shield on).
+  if (state.shield) {
+    const sseg = node('<div class="seg-row"><span>Shield</span><div class="seg"></div></div>');
+    for (const t of ["on", "off"]) {
+      const b = node("<button type='button'></button>");
+      b.textContent = t;
+      if ((state.shield.on ? "on" : "off") === t) b.classList.add("on");
+      b.title = t === "on"
+        ? "masked GPU offload: the card works on one-time-masked data"
+        : state.shield.off === "gpu"
+          ? "plain GPU: fastest, but unmasked - the host machine can see this conversation"
+          : "no offload: computed on the enclave's CPUs, the card sees nothing (slower)";
+      b.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if ((state.shield.on ? "on" : "off") === t) return;
+        try {
+          await setShield(t === "on");
+          sseg.querySelectorAll("button").forEach((x) =>
+            x.classList.toggle("on", x.textContent === (state.shield.on ? "on" : "off")));
+        } catch (err) {
+          pill("fail", ICONS.alert, " Shield was not changed: " + (err.message || err), 6000);
+        }
+      });
+      sseg.querySelector(".seg").appendChild(b);
+    }
+    modelMenu.appendChild(sseg);
+  }
   // thinking switch, shown only when the selected model reasons in <think>
   // blocks: off sends enable_thinking=false and the server pre-fills an
   // empty think block, so the model answers directly
@@ -6625,22 +7436,6 @@ function renderModelMenu() {
     }
     modelMenu.appendChild(gsg);
   }
-  const ms = mcpGroups();
-  if (ms.length) {
-    const on = ms.filter((g) => groupOn(g.name));
-    const mi = node('<button type="button" class="m-item" role="menuitem" aria-haspopup="dialog">' +
-      '<span class="m-txt"><span class="m-name">MCP servers</span><span class="m-sub"></span></span>' +
-      '<span class="m-go">' + ICONS.chev + "</span></button>");
-    mi.querySelector(".m-sub").textContent = !on.length ? "all off"
-      : on.length === ms.length ? (ms.length === 1 ? "on" : "all " + ms.length + " on")
-      : on.length + " of " + ms.length + " on: " + on.map((g) => g.label || g.name).join(", ");
-    mi.addEventListener("click", (e) => {
-      e.stopPropagation();
-      closeModelMenu();
-      openMcp();
-    });
-    modelMenu.appendChild(mi);
-  }
   if (state.tools && state.tools.enabled && toolGroups().length) {
     // THE LOOP, beside the tools because it is a way of using them: on, the
     // model is told to keep going until the goal's check passes and may wait
@@ -6679,6 +7474,22 @@ function renderModelMenu() {
       lsg.querySelector(".seg").appendChild(b);
     }
     modelMenu.appendChild(lsg);
+  }
+  const ms = mcpGroups();
+  if (ms.length) {
+    const on = ms.filter((g) => groupOn(g.name));
+    const mi = node('<button type="button" class="m-item" role="menuitem" aria-haspopup="dialog">' +
+      '<span class="m-txt"><span class="m-name">MCP servers</span><span class="m-sub"></span></span>' +
+      '<span class="m-go">' + ICONS.chev + "</span></button>");
+    mi.querySelector(".m-sub").textContent = !on.length ? "all off"
+      : on.length === ms.length ? (ms.length === 1 ? "on" : "all " + ms.length + " on")
+      : on.length + " of " + ms.length + " on: " + on.map((g) => g.label || g.name).join(", ");
+    mi.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeModelMenu();
+      openMcp();
+    });
+    modelMenu.appendChild(mi);
   }
 }
 
@@ -6766,6 +7577,32 @@ const modelsReady = (async () => {
   // should come back the moment GPU capacity does.
   state.gpu = info.gpu === true ? true : info.gpu === false ? false : null;
   state.search = info.search || { enabled: false };
+  // the Shield off switch, where this guest has one (see the model menu)
+  try {
+    const sr = await fetch("/.well-known/enclave-shield");
+    const sj = sr.ok ? await sr.json() : null;
+    state.shield = sj && sj.available === true ? sj : null;
+  } catch (_) { state.shield = null; }
+  // the choice this browser last made: a guest that restarted (or the machine
+  // that rebooted) comes back with Shield on, and only someone using the app
+  // can switch it off - so this tab does, saying so, rather than the host
+  let storedShield = null;
+  try { storedShield = localStorage.getItem("llmchat-shield"); } catch (_) {}
+  if (state.shield && (storedShield === "on" || storedShield === "off") && state.shield.on !== (storedShield === "on")) {
+    try {
+      const res = await fetch("/.well-known/enclave-shield", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ on: storedShield === "on" }) });
+      if (!res.ok) throw new Error("the enclave refused (" + res.status + ")");
+      state.shield = await res.json();
+      pill("ok", ICONS.check, state.shield.on
+        ? " Shield back on, as you last left it"
+        : state.shield.off === "gpu"
+          ? " Shield off again, as you last left it - plain GPU, the host can see this conversation"
+          : " Shield off again, as you last left it - computing on the enclave's CPUs", 7000);
+    } catch (err) {
+      pill("fail", ICONS.alert, " Could not restore your Shield choice: " + (err.message || err), 7000);
+    }
+  }
   // the deployment may start the search switch on; a stored choice still wins,
   // being the more recent statement of what this person wants
   if (state.search.default_on === true && storedWeb !== "off") state.webMode = "auto";
@@ -6800,7 +7637,7 @@ const modelsReady = (async () => {
   const def = models.find((m) => m.name === storedModel) ||
     models.find((m) => m.default) || models[0];
   state.model = def ? def.name : "";
-  modelLabel.textContent = def ? def.name : "server default";
+  syncModelLabel();
   // after state.model: the partial-offload half of the notice is per-model
   computeNotice();   // dialog is a no-op while the boot overlay is up; dismissBoot retries
   renderModelMenu();
@@ -7066,7 +7903,7 @@ async function warmLadder() {
   // untouched, so a larger redeploy restores the user's pick.
   if ((state.unfit[state.model] || state.hostPending[state.model]) && largestOk) {
     state.model = largestOk;
-    modelLabel.textContent = largestOk;
+    syncModelLabel();
     renderModelMenu();
   }
   // models the host hasn't loaded yet resolve by a deployment restart the

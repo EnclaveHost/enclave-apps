@@ -714,6 +714,10 @@ fn over_budget(entries: &[ModelEntry]) -> std::collections::HashMap<String, Stri
     let mut claimed = 0u64;
     for e in asc {
         let (kv, ws) = serve_cost(&e.cfg);
+        // what this model puts ON THE BUDGET: against card memory, not the
+        // part of the file the engine keeps in host memory (config host_bytes)
+        let weights = if is_vram { e.bytes.saturating_sub(e.cfg.host_bytes.unwrap_or(0)) } else { e.bytes };
+        let e = &ModelEntry { volume: e.volume.clone(), bytes: weights, cfg: e.cfg.clone() };
         let fits = claimed + e.bytes + kv + ws <= budget;
         if fits {
             // weights stay resident once preloaded; on a pooled host the KV
@@ -1035,6 +1039,21 @@ fn pool_refused(e: &str) -> bool {
     e.contains(POOL_FULL_MARKER) || e.contains(MTP_HEAD_FULL)
 }
 
+/// Is this host error the MTP head losing step with its sequence - an observe
+/// asked for rows the last harvest does not hold (`verify_rows < n`, or a row
+/// the target's decode never produced)? Only the DRAFT head is out of step: the
+/// target's own cache is intact, every token so far was verified by it, and
+/// nothing about the answer is wrong. Measured 2026-12-18 on the plain 35B copy:
+/// under KV-pool pressure, answers that had stepped aside and resumed ended with
+/// `mtp observe failed (rc -1; harvested rows stale?)` 4 times in 16, each with
+/// correct text up to the error. A pool refusal (rc 1) is not this.
+fn mtp_desynced(e: &str) -> bool {
+    e.contains("harvested rows stale") && !pool_refused(e)
+}
+
+const MTP_DESYNC_STATUS: &str =
+    "the speculative draft head lost its place; continuing without it";
+
 /// What generate() narrates while it waits for pool room. Opens with
 /// BUSY_STATUS, so internal_status holds an internal pass (router verdict,
 /// title, vision question) to its own busy allowance here exactly as in the
@@ -1269,6 +1288,13 @@ mod pool_wait_tests {
             mtp observe failed (rc 1; harvested rows stale?)"));
         assert!(pool_refused("[mtp_obs_failed] fused observe failed (rc 1; harvested rows stale?)"));
         assert!(!pool_refused("mtp observe failed (rc -1; harvested rows stale?)"));
+        // ...and that one IS a draft-head desync, which the answer survives on
+        // plain decode; a refusal for room is not
+        assert!(mtp_desynced("gpu: mtp_accept: ErrorCode::RuntimeError: Failed while accessing backend: \
+                              mtp observe failed (rc -1; harvested rows stale?)"));
+        assert!(!mtp_desynced(REFUSED));
+        assert!(!mtp_desynced("[mtp_obs_failed] fused observe failed (rc 1; harvested rows stale?)"));
+        assert!(!mtp_desynced("[plain_gpu] the connection to the host's plain engine was lost"));
         assert!(!pool_refused("mtp observe failed (rc 12; harvested rows stale?)"));
         // the in-place retry stays pool-only: a failed observe did not land,
         // and retrying without it would desync the head
@@ -1845,7 +1871,24 @@ enum Tok {
         offsets: Vec<u32>,
         /// THINK_CLOSE_TEXT ids, precomputed while the enc session lives
         think_close: Vec<u32>,
+        /// ASSISTANT_OPEN_TEXT ids, the same: turn_ids_for needs them AFTER generation, when the session is gone
+        /// (asking then failed, so a finished answer never carried its ids and mm37's end parks went unused)
+        assistant_open: Vec<u32>,
+        /// the model volume, to open an encode session again when a tool step re-encodes after generation took it
+        volume: String,
     },
+}
+
+thread_local! {
+    /// ONE SLOT A CHAT. The encode session has tokenized and decoded nothing, so it is a fresh sequence: drop_enc()
+    /// leaves it here and the generation that follows takes it (generate_attempt) instead of opening a second
+    /// session. A host caps live sessions, and a chat that held its encode session for the whole request (tools and
+    /// search deployments, so a tool step could re-encode) plus its generation session plus an idle scratch branch
+    /// held three - 16 slots then ran 5 chats while the rest waited at "Preparing".
+    static SPARE_SESSION: std::cell::RefCell<Option<Session>> = const { std::cell::RefCell::new(None) };
+}
+fn take_spare_session() -> Option<Session> {
+    SPARE_SESSION.with(|s| s.borrow_mut().take())
 }
 
 impl Tok {
@@ -1855,12 +1898,18 @@ impl Tok {
                 .encode(text, add_special)
                 .map(|e| e.get_ids().to_vec())
                 .map_err(|e| format!("tokenize: {e}")),
-            Tok::Host { enc, .. } => {
+            Tok::Host { enc, volume, .. } => {
                 let mut b = enc.borrow_mut();
-                let sess = b
-                    .as_mut()
-                    .ok_or("host tokenizer: encode requested after the prompt phase")?;
-                sess.tokenize(text)
+                if b.is_none() {
+                    // the generation took the encode session (or it was dropped): a tool step re-encoding its
+                    // rebuilt prompt gets one back - the spare if nothing took it, else a fresh one, waiting out a
+                    // full engine like any other open
+                    *b = Some(match take_spare_session() {
+                        Some(s) => s,
+                        None => open_encode_session(volume)?,
+                    });
+                }
+                b.as_mut().unwrap().tokenize(text)
             }
         }
     }
@@ -1873,10 +1922,38 @@ impl Tok {
             Tok::Host { think_close, .. } => think_close.clone(),
         }
     }
-    /// free the encode session's slot; prompt building is over
+    /// the ids of the assistant opener the chat template writes ("<|im_start|>assistant\n")
+    fn assistant_open_ids(&self) -> Vec<u32> {
+        match self {
+            Tok::Local(t) => t
+                .encode(ASSISTANT_OPEN_TEXT, false)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default(),
+            Tok::Host { assistant_open, .. } => assistant_open.clone(),
+        }
+    }
+    /// prompt building is over: hand the encode session to the generation that follows (SPARE_SESSION), so the
+    /// chat holds one session slot, not two
     fn drop_enc(&self) {
         if let Tok::Host { enc, .. } = self {
-            *enc.borrow_mut() = None;
+            if let Some(s) = enc.borrow_mut().take() {
+                SPARE_SESSION.with(|sp| *sp.borrow_mut() = Some(s));
+            }
+        }
+    }
+}
+
+/// an encode-only session on the model, waiting while every engine slot is taken
+fn open_encode_session(volume: &str) -> Result<Session, String> {
+    let t0 = now_ms();
+    loop {
+        let r = load_by_name(volume)
+            .map_err(|e| format!("host tokenizer: {e:?}"))
+            .and_then(|g| g.init_execution_context().map_err(|e| nn_err("init", e)));
+        match r {
+            Ok(ctx) => return Ok(Session::Ggml { ctx }),
+            Err(e) if e.contains(BUSY_MARKER) && now_ms() - t0 < BUSY_WAIT_BUDGET_MS => sleep_ms(BUSY_POLL_MS),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -1888,22 +1965,25 @@ fn make_tok(cfg: &AppConfig, mode: &str, since: u128) -> Result<Tok, String> {
     if cfg.tokenizer == "host" {
         if let Some(&(target, _)) = targets_for(cfg, mode).first() {
             if let Ok(mut sess) = Session::open(cfg, target) {
-                let r = (|| -> Result<(Vec<u8>, Vec<u32>, Vec<u32>), String> {
+                let r = (|| -> Result<(Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>), String> {
                     let caps = sess.caps()?;
                     if !caps.host_tok {
                         return Err("host predates the tokenizer verbs".into());
                     }
                     let (pieces, offsets) = sess.vocab_pieces()?;
                     let think_close = sess.tokenize(THINK_CLOSE_TEXT)?;
-                    Ok((pieces, offsets, think_close))
+                    let assistant_open = sess.tokenize(ASSISTANT_OPEN_TEXT)?;
+                    Ok((pieces, offsets, think_close, assistant_open))
                 })();
-                if let Ok((pieces, offsets, think_close)) = r {
+                if let Ok((pieces, offsets, think_close, assistant_open)) = r {
                     let _ = init_note("tok_host", since);
                     return Ok(Tok::Host {
                         enc: std::cell::RefCell::new(Some(sess)),
                         pieces,
                         offsets,
                         think_close,
+                        assistant_open,
+                        volume: cfg.model_volume.clone(),
                     });
                 }
             }
@@ -2460,6 +2540,10 @@ impl Session {
                  Tensor::new(&[1, pending.len() as u32], TensorType::I32, &pbytes)),
                 topk_input(),
                 timing_input(),
+                // mm31 opt-in: while another chat is generating on this engine the host may refuse the round
+                // ([mtp_shared]); generate_mtp then finishes on plain steps, which the host merges into one batch
+                // with the other chats' steps instead of taking the decode turn alone
+                ("shared_ok".to_string(), Tensor::new(&[1], TensorType::I32, &1i32.to_le_bytes())),
             ];
             // a round refused for pool room ran its observe before the
             // verify: it has landed, and must not be sent twice (pool_retry)
@@ -2488,6 +2572,45 @@ impl Session {
             .collect();
         let rows = rows_from_outs(&outs, pending.len() + drafts.len(), cfg.vocab)?;
         Ok((drafts, rows))
+    }
+
+    /// A batched step that keeps the draft head fed: one token, merged by the host with the other chats' steps, its
+    /// row kept for this sequence's head (`fresh` starts the kept rows over). Returns the row, the rows kept so far
+    /// (None when the host could not keep this one, or predates keeping: the head then cannot be caught up), and
+    /// whether another chat is still generating on the engine.
+    fn feed_keep(&mut self, cfg: &AppConfig, id: u32, fresh: bool) -> Result<(Row, Option<usize>, bool), String> {
+        alive()?;
+        let Session::Ggml { ctx } = self else {
+            return Err("batched decoding needs the ggml backend".into());
+        };
+        let outs = pool_retry(|_| {
+            ctx.compute(vec![
+                ("tokens".to_string(), Tensor::new(&[1, 1], TensorType::I32, &(id as i32).to_le_bytes())),
+                ("mtp_keep".to_string(), Tensor::new(&[1], TensorType::I32, &(if fresh { 2i32 } else { 1i32 }).to_le_bytes())),
+                topk_input(),
+                timing_input(),
+            ]).map_err(|e| nn_err("feed", e))
+        })?;
+        note_timing("feed", &outs);
+        let int = |name: &str| outs.iter().find(|(n, _)| n == name).and_then(|(_, t)| t.data().get(0..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let kept = int("kept").filter(|&k| k > 0).map(|k| k as usize);
+        let shared = int("shared").map(|v| v != 0).unwrap_or(true);
+        let mut rows = rows_from_outs(&outs, 1, cfg.vocab)?;
+        Ok((rows.pop().unwrap(), kept, shared))
+    }
+
+    /// Feed the rows kept by batched steps (from position `pos0`) into the draft head: it stands on the latest
+    /// position again and speculative rounds can resume. Returns the rows fed.
+    fn mtp_catchup(&mut self, pos0: usize) -> Result<usize, String> {
+        let Session::Ggml { ctx } = self else {
+            return Err("speculative decoding needs the ggml backend".into());
+        };
+        let outs = ctx
+            .compute(vec![("mtp_catchup".to_string(), Tensor::new(&[1], TensorType::I32, &(pos0 as i32).to_le_bytes())), timing_input()])
+            .map_err(|e| nn_err("mtp_catchup", e))?;
+        note_timing("mtp_catchup", &outs);
+        let n = outs.iter().find(|(n, _)| n == "observed").and_then(|(_, t)| t.data().get(0..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))).unwrap_or(0);
+        Ok(n.max(0) as usize)
     }
 
     /// ggml only: mirror a verify round's accepted tokens into the MTP head
@@ -2894,9 +3017,25 @@ fn open_spec(
 /// itself through the host's head context, so no draft model, no draft
 /// sessions, half the slot cost of a model-draft rig.
 struct MtpRig {
-    tscr: Session,
+    /// the scratch branch for branch-commit rounds; None when the host keeps recurrent snapshots deep enough to
+    /// rewind on the real sequence (rewind-commit never touches the branch, and an idle branch still held one of the
+    /// engine's session slots for the whole answer - a third of a chat's slots, so a third of the chats that could run)
+    tscr: Option<Session>,
     t_seq: i32,
     tscr_seq: i32,
+}
+/// the scratch branch, for the branch-commit paths that use it
+fn scratch(t: &mut Option<Session>) -> Result<&mut Session, String> {
+    t.as_mut().ok_or_else(|| "internal: a branch-commit round without its scratch branch".to_string())
+}
+/// open the scratch branch only for a host that cannot rewind on the real sequence (rewind_depth 0)
+fn open_scratch(cfg: &AppConfig, target: ExecutionTarget, rewind_depth: i32) -> Result<(Option<Session>, i32), String> {
+    if rewind_depth > 0 {
+        return Ok((None, -1));
+    }
+    let mut t = Session::open(cfg, target)?;
+    let seq = t.caps()?.seq;
+    Ok((Some(t), seq))
 }
 
 fn open_mtp(
@@ -2934,8 +3073,7 @@ fn open_mtp(
         }
     }
     let t_seq = caps.seq;
-    let mut tscr = Session::open(cfg, target)?;
-    let tscr_seq = tscr.caps()?.seq;
+    let (tscr, tscr_seq) = open_scratch(cfg, target, caps.rewind_depth)?;
     Ok(MtpRig { tscr, t_seq, tscr_seq })
 }
 
@@ -2947,10 +3085,9 @@ fn open_lookup(
     target: ExecutionTarget,
     sess: &mut Session,
 ) -> Result<MtpRig, String> {
-    let t_seq = sess.caps()?.seq; // also the host capability probe
-    let mut tscr = Session::open(cfg, target)?;
-    let tscr_seq = tscr.caps()?.seq;
-    Ok(MtpRig { tscr, t_seq, tscr_seq })
+    let caps = sess.caps()?; // also the host capability probe
+    let (tscr, tscr_seq) = open_scratch(cfg, target, caps.rewind_depth)?;
+    Ok(MtpRig { tscr: tscr, t_seq: caps.seq, tscr_seq })
 }
 
 struct GenParams {
@@ -3389,9 +3526,21 @@ fn generate(
     // a long answer that steps aside more than once is not cut off for the
     // time it spent making progress in between
     let (mut since, mut reopens, mut grown) = (None::<u128>, 0u32, 0usize);
+    // the draft path this attempt uses: the configured one, until the MTP head
+    // desyncs (mtp_desynced), after which the answer finishes on plain decode
+    let plain = DraftPlan::Plain;
+    let mut draft = draft;
     loop {
         match generate_attempt(cfg, prompt, target, tname, p, draft, &mut ans, status) {
             Ok(s) => return Ok(s),
+            // resume exactly as after a step-aside (re-prefill, the answer so far
+            // fed behind it, the same Answer decoding on), without the head
+            Err(e) if mtp_desynced(&e) && !matches!(draft, DraftPlan::Plain) => {
+                draft = &plain;
+                if !status(MTP_DESYNC_STATUS) {
+                    return Err("client disconnected".into());
+                }
+            }
             Err(e) if pool_refused(&e) => {
                 POOL_STEP_ASIDES.with(|c| c.set(c.get() + 1));
                 if ans.out.generated.len() > grown {
@@ -3471,7 +3620,9 @@ fn generate_attempt(
     // context window's KV in the share's VRAM) and fails fast when they are
     // all taken - queue politely: status keepalives out, poll every couple of
     // seconds, give up only after a real wait or when the client hangs up.
+    let spare = if cfg.backend == "ggml" { take_spare_session() } else { None };
     let mut sess = loop {
+        if let Some(s) = spare { break s; }
         match Session::open(cfg, target) {
             Ok(s) => break s,
             Err(e) if e.contains(BUSY_MARKER) => {
@@ -4027,6 +4178,15 @@ fn generate_mtp(
 
     let recent = out.recent(prompt_ids, p.sample.rep_window);
     let mut pending = pick_row(&mut t_logits, &recent, &p.sample, &mut rng);
+    // BATCHED: set once the host refused a round because another chat is generating on the same engine. A speculative
+    // round takes the decode turn alone, so beside other chats it costs everyone time; a plain step merges with theirs
+    // into one pass over the weights. Each batched step keeps its row for the draft head; once this chat is alone again
+    // (two steps running), the head catches up on those rows and drafting resumes. A step whose row could not be kept
+    // (an older host, a batch mixed with a prefill) leaves the rest of the answer batched.
+    let mut batched = false;
+    let mut keep_from: Option<usize> = None; // position of the first kept row (None = cannot catch up)
+    let mut kept_rows = 0usize;
+    let mut alone = 0u32;
     'outer: loop {
         if cfg.eos.contains(&pending) { break; }
         if out.generated.len() >= p.max_new { finish = "length"; break; }
@@ -4057,6 +4217,8 @@ fn generate_mtp(
         //    head, branch adopted - so the MTP head never goes stale on
         //    tokens the server chose rather than the model.
         if think.over(&out) {
+            // a forced close mirrors straight into the head; kept rows from before it could no longer be lined up
+            if batched { keep_from = None; }
             let _ = status(&think.note());
             if !out.push_forced(&think.close) {
                 break 'outer;
@@ -4077,8 +4239,8 @@ fn generate_mtp(
                 sess.mtp_accept(t_fed, &ids)?;
                 t_fed += ids.len();
             } else {
-                tscr.copy_from(t_seq, t_fed)?;
-                rows = tscr.feed_all_mtp(cfg, &ids, t_seq)?;
+                scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+                rows = scratch(&mut tscr)?.feed_all_mtp(cfg, &ids, t_seq)?;
                 let tscr_fed = t_fed + ids.len();
                 sess.mtp_accept(t_fed, &ids)?;
                 sess.copy_from(tscr_seq, tscr_fed)?;
@@ -4087,6 +4249,33 @@ fn generate_mtp(
             let recent = out.recent(prompt_ids, p.sample.rep_window);
             let last = rows.len() - 1;
             pending = pick_row(&mut rows[last], &recent, &p.sample, &mut rng);
+            continue 'outer;
+        }
+        // -- sharing the engine: one plain step, merged by the host with the other chats' steps, its row kept for the head
+        if batched {
+            if let (Some(from), true) = (keep_from, alone >= 2) {
+                // alone again: bring the head up to date on everything decoded batched, then draft from here
+                if sess.mtp_catchup(from).map(|n| n == kept_rows && n > 0).unwrap_or(false) {
+                    batched = false;
+                    keep_from = None;
+                    alone = 0;
+                    let _ = status("alone on the engine again: drafting resumed");
+                } else {
+                    keep_from = None; // the head could not catch up: finish batched
+                }
+            }
+        }
+        if batched {
+            let fresh = kept_rows == 0;
+            let (mut row, kept, shared) = sess.feed_keep(cfg, pending, fresh)?;
+            match kept {
+                Some(n) if keep_from.is_some() && n == kept_rows + 1 => kept_rows = n,
+                _ => keep_from = None,
+            }
+            alone = if shared { 0 } else { alone + 1 };
+            t_fed += 1;
+            let recent = out.recent(prompt_ids, p.sample.rep_window);
+            pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
             continue 'outer;
         }
         // -- the head proposes (0..=k tokens; an empty draft still verifies
@@ -4107,6 +4296,31 @@ fn generate_mtp(
                 &[pending],
             ) {
                 Ok(v) => v,
+                // refused before anything ran: the observe it carried did not land, which no longer matters (the
+                // head is not used again this answer); this token goes in as the first plain, merged step
+                Err(e) if e.contains("[mtp_shared]") => {
+                    batched = true;
+                    let _ = status("another chat is generating: decoding together with it (batched) instead of drafting alone");
+                    // the round carried the last round's observe and did not land it: land it now, so the head has
+                    // everything before this point and the kept rows start exactly here
+                    keep_from = Some(t_fed);
+                    if let Some((op, ot)) = obs_now.as_ref() {
+                        if sess.mtp_accept(*op, ot).is_err() { keep_from = None; }
+                    }
+                    kept_rows = 0;
+                    // `pending` is already in the answer (pushed at the top of the loop): it must be FED here, as the
+                    // first batched step, before the loop goes round again - going round without it repeats the token
+                    let (mut row, kept, shared) = sess.feed_keep(cfg, pending, true)?;
+                    match kept {
+                        Some(1) if keep_from.is_some() => kept_rows = 1,
+                        _ => keep_from = None,
+                    }
+                    alone = if shared { 0 } else { 1 };
+                    t_fed += 1;
+                    let recent = out.recent(prompt_ids, p.sample.rep_window);
+                    pending = pick_row(&mut row, &recent, &p.sample, &mut rng);
+                    continue 'outer;
+                }
                 Err(e) if e.contains("[mtp_obs_failed]") => {
                     // the observe failed BEFORE any decode ran, so the
                     // harvest rows are intact: land it explicitly
@@ -4152,8 +4366,8 @@ fn generate_mtp(
                 rows = sess.feed_all_mtp(cfg, &feed, t_seq)?;
                 t_fed += feed.len();
             } else {
-                tscr.copy_from(t_seq, t_fed)?;
-                rows = tscr.feed_all_mtp(cfg, &feed, t_seq)?;
+                scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+                rows = scratch(&mut tscr)?.feed_all_mtp(cfg, &feed, t_seq)?;
                 tscr_fed = t_fed + feed.len();
             }
         }
@@ -4506,8 +4720,8 @@ fn generate_lookup(
             rows = sess.feed_all(cfg, &feed)?;
             t_fed += feed.len();
         } else {
-            tscr.copy_from(t_seq, t_fed)?;
-            rows = tscr.feed_all(cfg, &feed)?;
+            scratch(&mut tscr)?.copy_from(t_seq, t_fed)?;
+            rows = scratch(&mut tscr)?.feed_all(cfg, &feed)?;
             tscr_fed = t_fed + feed.len();
         }
         // -- verify: accept while the target's own sample agrees
@@ -4924,6 +5138,9 @@ const MAX_TURN_IDS: usize = 65536;
 /// turn boundary, tool response or image pad rides in on them. Qwen-family
 /// vocabularies hold every added token at and above the lowest end-of-turn
 /// id (248044.. on the 0.8B and the 27B alike), so that id is the floor.
+/// the chatml assistant opener a prompt ends in (see turn_ids_for)
+const ASSISTANT_OPEN_TEXT: &str = "<|im_start|>assistant\n";
+
 fn valid_turn_ids(cfg: &AppConfig, tok: &Tok, ids: &[u32]) -> bool {
     let Some(&floor) = cfg.eos.iter().min() else { return false };
     if ids.is_empty() || ids.len() > MAX_TURN_IDS {
@@ -4941,7 +5158,7 @@ fn valid_turn_ids(cfg: &AppConfig, tok: &Tok, ids: &[u32]) -> bool {
 /// ended in (everything after the last "<|im_start|>assistant\n") and every
 /// token generated, without the stop token the template writes back itself.
 fn turn_ids_for(tok: &Tok, prompt: &[u32], generated: &[u32], eos: &[u32]) -> Option<Vec<u32>> {
-    let open = tok.encode_ids("<|im_start|>assistant\n", false).ok()?;
+    let open = tok.assistant_open_ids();
     if open.is_empty() || prompt.len() < open.len() {
         return None;
     }
@@ -6472,7 +6689,7 @@ impl<'a> ToolLoop<'a> {
         };
         let (ok, text) = match refused {
             Some(t) => {
-                messages.push(ChatMsg::text("assistant", canonical_call(c)));
+                messages.push(ChatMsg::text("assistant", canonical_call(c, self.budget.format)));
                 messages.push(ChatMsg::text("user", tools::response_turn(&c.name, &t)));
                 (false, t)
             }
@@ -6480,7 +6697,7 @@ impl<'a> ToolLoop<'a> {
                 let was = self.prompt_tokens;
                 // the summary is the result, so it reads as text rather than
                 // as one escaped JSON string inside the call
-                let call = canonical_call(&tools::ToolCall {
+                let call = canonical_call_fmt(self.budget.format, &tools::ToolCall {
                     name: c.name.clone(),
                     args: serde_json::json!({ "summary": "(in the result below)" }),
                 });
@@ -6539,7 +6756,7 @@ impl<'a> ToolLoop<'a> {
         self.compact_told = true;
         self.held = Some(serde_json::json!({ "name": c.name, "arguments": c.args }).to_string());
         on_note("the context is nearly full; the model was asked to compact it before calling anything else");
-        messages.push(ChatMsg::text("assistant", canonical_call(c)));
+        messages.push(ChatMsg::text("assistant", canonical_call(c, self.budget.format)));
         messages.push(ChatMsg::text(
             "user",
             tools::response_turn(
@@ -6616,7 +6833,7 @@ impl<'a> ToolLoop<'a> {
         let was = self.prompt_tokens;
         let gone = self.replace_history(
             messages,
-            canonical_call(&tools::ToolCall {
+            canonical_call_fmt(self.budget.format, &tools::ToolCall {
                 name: tools::COMPACT_TOOL.to_string(),
                 args: serde_json::json!({ "summary": "(written by the app, in the result below)" }),
             }),
@@ -7041,7 +7258,9 @@ impl<'a> ToolLoop<'a> {
         on_result: &dyn Fn(&serde_json::Value),
         on_note: &dyn Fn(&str),
     ) -> bool {
-        let Some(c) = tools::parse_calls(text).into_iter().next() else {
+        // the loop's OWN registry, so a call that wrote only its arguments
+        // (`<function={"command": ..}`) can still be matched to its tool
+        let Some(c) = tools::parse_calls_for(text, self.tools()).into_iter().next() else {
             // No call parsed - but was one ATTEMPTED? Left alone it reaches
             // the user as raw JSON, which the next turn then copies back out
             // of history (seen live 2026-08-05: {"arguments":{"url":...}}
@@ -7061,24 +7280,7 @@ impl<'a> ToolLoop<'a> {
                     messages.push(ChatMsg::text("assistant", strip_think(text).trim().to_string()));
                     messages.push(ChatMsg::text(
                         "user",
-                        tools::response_turn(
-                            "tool_call",
-                            // The wrong shapes are NAMED, because this model does
-                            // not make one kind of mistake - it picks between
-                            // several. Telling it only what the right shape looks
-                            // like leaves it free to choose a different wrong one
-                            // on the retry, which is what the live traces show.
-                            "This call was NOT run: it could not be parsed. Write it as ONE \
-                             JSON object between <tool_call> and </tool_call>, with exactly \
-                             two top-level fields, \"name\" and \"arguments\", like this:\n\
-                             <tool_call>\n\
-                             {\"name\": \"web_search\", \"arguments\": {\"query\": \"what to \
-                             search for\"}}\n\
-                             </tool_call>\n\
-                             Do NOT write <function=name>. Do NOT put the name inside \
-                             \"arguments\". Do NOT send \"arguments\" as a quoted string; it \
-                             is an object. Always close the tag with </tool_call>. Rewrite \
-                             the call in exactly that shape, or answer in prose without one.",
+                        tools::response_turn("tool_call", tools::malformed_hint(self.budget.format)
                         ),
                     ));
                     return true;
@@ -7091,6 +7293,10 @@ impl<'a> ToolLoop<'a> {
             // is not yet
             return self.bounce_unverified(text, messages, on_note);
         };
+        // a call parsed: the malformed count is of drafts IN A ROW. Counted
+        // over the whole answer, three slips across a 30-call task ended it
+        // mid-investigation with no answer at all (2026-12-18, T1 / T2).
+        self.malformed_tries = 0;
         // Out of calls: say so once and let it write the answer. Saying it
         // twice is a loop, so the second offence ends the turn - refused, so
         // the legs deliver the reason rather than a visible fake call. Under
@@ -7104,7 +7310,7 @@ impl<'a> ToolLoop<'a> {
             }
             self.limit_told = true;
             on_note("the tool-call limit for one answer was reached; the model will finish with what it has");
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7126,7 +7332,7 @@ impl<'a> ToolLoop<'a> {
             }
             self.time_told = true;
             on_note("the time budget for one answer ran out; the model will finish with what it has");
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7146,7 +7352,7 @@ impl<'a> ToolLoop<'a> {
         // the identical call coming back runs, because the only thing this can
         // be wrong about is a model that genuinely meant the literal string.
         if let Some((arg, val)) = tools::stub_arg(&c.args) {
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, self.budget.format);
             if !self.stub_asked.iter().any(|k| k == &key) {
                 if self.stub_asked.len() >= STUB_RETRIES {
                     self.refused = Some(REFUSED_STUB);
@@ -7157,7 +7363,7 @@ impl<'a> ToolLoop<'a> {
                     "the model wrote a tool call with an argument it had not filled in; \
                      asking it what the call is actually for",
                 );
-                messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+                messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
                 messages.push(ChatMsg::text(
                     "user",
                     tools::response_turn(
@@ -7209,7 +7415,7 @@ impl<'a> ToolLoop<'a> {
             on_note(&format!(
                 "{max} tool calls in a row failed; the model will finish with what it has"
             ));
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7227,7 +7433,7 @@ impl<'a> ToolLoop<'a> {
         // many times in a row as it may be. Not run, and told so; a
         // different call is the way on, and resets the count. Asking for
         // this one yet again ends the answer.
-        let key = canonical_call(&c);
+        let key = canonical_call(&c, self.budget.format);
         let tracked = c.name != "wait" && c.name != tools::AGENT_TOOL;
         let max = self.budget.max_repeats;
         if tracked && max != 0 && self.repeats >= max && self.last_call.as_deref() == Some(key.as_str()) {
@@ -7240,7 +7446,7 @@ impl<'a> ToolLoop<'a> {
                 "the model asked for the same tool call a {} time in a row; it was not run",
                 ordinal(max + 1)
             ));
-            messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+            messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
             messages.push(ChatMsg::text(
                 "user",
                 tools::response_turn(
@@ -7411,7 +7617,7 @@ impl<'a> ToolLoop<'a> {
         let text = format!("{text}{}", self.compact_note());
         // The model's own call goes back in as the assistant turn it was, so
         // the next pass sees what it asked for beside what came back.
-        messages.push(ChatMsg::text("assistant", canonical_call(&c)));
+        messages.push(ChatMsg::text("assistant", canonical_call(&c, self.budget.format)));
         let mut turn = ChatMsg::text("user", tools::response_turn(&c.name, &text));
         if let Some(b) = picture.filter(|_| shown) {
             turn.images.push(b);
@@ -7691,8 +7897,13 @@ impl CallGate {
     /// belongs to the user now: silence would be the worse failure.
     fn flush(&mut self) -> Option<String> {
         self.decided = true;
-        self.suppress = false;
-        let out = std::mem::take(&mut self.held);
+        let held = std::mem::take(&mut self.held);
+        // held as a call and nothing ran it: if it was only an imitation of
+        // the protocol, the user gets the answer inside it, not the tags
+        let out = match std::mem::take(&mut self.suppress) {
+            true => unrun_markup_removed(&held).unwrap_or(held),
+            false => held,
+        };
         (!out.is_empty()).then_some(out)
     }
 
@@ -7711,11 +7922,15 @@ impl CallGate {
 /// The call, rewritten in the trained form. The raw reply may carry a
 /// half-open tag (the stop string ate the closer) or a fence, and feeding that
 /// back would teach the model its own malformed output was acceptable.
-fn canonical_call(c: &tools::ToolCall) -> String {
-    format!(
-        "<tool_call>\n{}\n</tool_call>",
-        serde_json::json!({ "name": c.name, "arguments": c.args })
-    )
+/// A call as it goes back into the history: in the syntax the model was taught
+/// (tools::render_call). Writing the 35B's XML calls back as JSON is what
+/// taught it to mix the two (2026-12-18).
+fn canonical_call(c: &tools::ToolCall, fmt: tools::CallFormat) -> String {
+    tools::render_call(c, fmt)
+}
+
+fn canonical_call_fmt(fmt: tools::CallFormat, c: &tools::ToolCall) -> String {
+    tools::render_call(c, fmt)
 }
 
 // ------------------------------------------- client tools (the passthrough) --
@@ -7743,7 +7958,7 @@ fn fold_tool_history(messages: &mut Vec<ChatMsg>) {
                 if !content.is_empty() {
                     content.push('\n');
                 }
-                content.push_str(&canonical_call(&tools::ToolCall { name, args }));
+                content.push_str(&canonical_call(&tools::ToolCall { name, args }, tools::CallFormat::Hermes));
             }
             m.content = content;
             out.push(m);
@@ -7826,6 +8041,45 @@ fn attempted_call(text: &str) -> bool {
     text[body..]
         .find("<tool_call>")
         .is_some_and(|i| text[body + i + "<tool_call>".len()..].contains('{'))
+}
+
+/// The tags a model writes when it IMITATES the tool protocol instead of
+/// using it. Only the server writes a `<tool_response>`, and a `<tool_call>`
+/// with no object after it called nothing (see attempted_call).
+const UNRUN_TAGS: [&str; 4] = ["<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+
+/// An answer that opens like a call but called nothing, with the imitation
+/// taken out. qwen2.5-0.5b, offered the search tools, answered every turn
+/// (2026-12-22) as `<tool_call>\n<tool_response>\nThe fastest land animal is
+/// the cheetah...\n</tool_response>`: an empty call, then a result it wrote
+/// itself around its own answer. Nothing parses or runs, so the gate flushed
+/// the whole thing onto the page. What is left once the tags go is the answer.
+///
+/// None (leave the text alone) unless the body OPENS with one of the tags and
+/// no call was attempted - the same test the gate holds on, so an answer that
+/// explains the tags somewhere in its prose is never edited, and an attempted
+/// call keeps its own path (the rewrite request, then the refusal note).
+fn unrun_markup_removed(body: &str) -> Option<String> {
+    let t = body.trim_start();
+    if !UNRUN_TAGS.iter().any(|tag| t.starts_with(tag)) || attempted_call(body) {
+        return None;
+    }
+    let mut out = t.to_string();
+    for tag in UNRUN_TAGS {
+        out = out.replace(tag, "");
+    }
+    Some(out.trim().to_string())
+}
+
+/// The whole reply, think block included, with unrun_markup_removed applied
+/// to the part after the block.
+fn reply_without_unrun_markup(text: &str) -> String {
+    let body = text.rfind("</think>").map_or(0, |i| i + "</think>".len());
+    match unrun_markup_removed(&text[body..]) {
+        Some(clean) if body == 0 => clean,
+        Some(clean) => format!("{}\n\n{clean}", text[..body].trim_end()),
+        None => text.to_string(),
+    }
 }
 
 /// How much of an unparseable call a note carries. Long enough to show the
@@ -10403,9 +10657,9 @@ fn handle_chat(raw: &serde_json::Value, req: IncomingRequest, out: ResponseOutpa
         // session made that a hard error ("encode requested after the prompt
         // phase", live 2026-08-04). Holding it costs one extra session slot
         // for the request's lifetime; tools deployments run MAX_SESSIONS >= 2.
-        if tl.is_none() && !may_search {
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        // a tool call or the search remedy that rebuilds the prompt re-encodes through a session opened again on
+        // demand (Tok::encode_ids), so the encode session is handed to the generation in every case
+        tok.drop_enc(); // prompt building is over; the generation takes this session
         for (i, (target, tname)) in targets_for(cfg, mode).iter().enumerate() {
             if i > 0 && !send(serde_json::json!({ "notice": format!("gpu failed ({last_err}); retrying on cpu") })) {
                 break;
@@ -10953,10 +11207,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
         let effort =
             resolve_effort(cfg, &tok, &messages, mode, think_open, router_effort, &leg_status);
         let params = gen_params(cfg, &creq, stops, think_open, effort);
-        if tl.is_none() {
-            // see handle_chat: a tool step re-encodes; keep the session then
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        tok.drop_enc(); // prompt building is over; the generation takes this session (a tool step re-encodes on a reopened one)
         for (target, tname) in targets_for(cfg, mode).iter() {
             // re-emit the prompt-side think opening ahead of the first real
             // delta (see handle_chat) so clients receive a complete block
@@ -11227,10 +11478,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
         think_open = opened;
         effort = resolve_effort(cfg, &tok, &messages, mode, think_open, router_effort, &no_status);
         params = gen_params(cfg, &creq, stops, think_open, effort);
-        if tl.is_none() {
-            // see handle_chat: a tool step re-encodes; keep the session then
-            tok.drop_enc(); // prompt building is over; free the encode slot
-        }
+        tok.drop_enc(); // prompt building is over; the generation takes this session (a tool step re-encodes on a reopened one)
         for (target, tname) in targets_for(cfg, mode).iter() {
             match generate(cfg, &tok, &prompt_ids, *target, tname, &params, draft_cfg, &sink, &sink) {
                 Ok(s) => {
@@ -11260,7 +11508,7 @@ fn handle_completions(raw: &serde_json::Value, req: IncomingRequest, out: Respon
                     // refusal; raw dead JSON is not an answer
                     let text = match refused {
                         Some(n) => note_for_unrun(&s.text, n),
-                        None => s.text.clone(),
+                        None => reply_without_unrun_markup(&s.text),
                     };
                     // the prompt force-opened the think block; restore the tag
                     // so the reply carries a complete one
@@ -12824,6 +13072,54 @@ mod tests {
         assert!(g.flush().unwrap().trim_start().starts_with("<tool_call>"));
     }
 
+    /// qwen2.5-0.5b offered the search tools, 2026-12-22: an empty call and a
+    /// result it wrote itself. Held as a call, nothing runs it, and the flush
+    /// hands over the answer inside it - not the tags.
+    #[test]
+    fn an_imitated_call_is_flushed_as_its_answer() {
+        let mut g = CallGate::new(true, false);
+        for d in ["<tool_call>", "\n<tool_response>\n", "The fastest land animal is the cheetah.", "\n</tool_response>"] {
+            assert_eq!(g.push(d), None, "held while it looks like a call");
+        }
+        assert_eq!(g.flush().as_deref(), Some("The fastest land animal is the cheetah."));
+    }
+
+    #[test]
+    fn only_an_imitation_loses_its_tags() {
+        let fake = "<tool_call>\n<tool_response>\nThe cheetah.\n</tool_response>";
+        assert_eq!(reply_without_unrun_markup(fake), "The cheetah.");
+        // a think block stays, the body after it is cleaned
+        assert_eq!(reply_without_unrun_markup(&format!("Easy one.\n</think>\n{fake}")), "Easy one.\n</think>\n\nThe cheetah.");
+        // a call that was ATTEMPTED is not an imitation: its own path handles it
+        let attempted = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"cheetah\"}}\n</tool_call>";
+        assert_eq!(reply_without_unrun_markup(attempted), attempted);
+        // an answer that EXPLAINS the tags is prose, and is never edited
+        let prose = "The server wraps results in <tool_response> tags.";
+        assert_eq!(reply_without_unrun_markup(prose), prose);
+        // and a gate holding a real (unexecuted) call still delivers it whole
+        let mut g = CallGate::new(true, false);
+        assert_eq!(g.push(attempted), None);
+        assert_eq!(g.flush().as_deref(), Some(attempted));
+    }
+
+    /// One deployment, two model families: the 35B keeps the deployment's
+    /// qwen-xml, the catalog entry that names hermes gets hermes, and the
+    /// deployment's tools block (credentials and all) is not restated.
+    #[test]
+    fn a_catalog_entry_may_name_its_own_call_format() {
+        let mut raw: serde_json::Value = serde_json::from_slice(config::APP_CONFIG_JSON).unwrap();
+        raw["tools"] = serde_json::json!({ "builtin": ["web_search"], "call_format": "qwen-xml" });
+        let top = config::resolve_entry(&raw, "big", serde_json::json!({})).unwrap();
+        assert_eq!(top.tools.unwrap().call_format, tools::CallFormat::QwenXml);
+        let small = config::resolve_entry(&raw, "small", serde_json::json!({ "call_format": "hermes" })).unwrap();
+        let t = small.tools.unwrap();
+        assert_eq!(t.call_format, tools::CallFormat::Hermes);
+        assert_eq!(t.builtin, vec!["web_search".to_string()]);
+        // no tools block: the field has nothing to change and changes nothing
+        raw.as_object_mut().unwrap().remove("tools");
+        assert!(config::resolve_entry(&raw, "small", serde_json::json!({ "call_format": "hermes" })).unwrap().tools.is_none());
+    }
+
     #[test]
     fn an_unarmed_gate_is_a_pipe() {
         let mut g = CallGate::new(false, false);
@@ -13734,7 +14030,7 @@ mod tests {
             on_note: &dyn Fn(&str),
         ) {
             let c = tools::ToolCall { name: name.into(), args: serde_json::json!({ "n": n }) };
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, tools::CallFormat::Hermes);
             let r = tools::ToolResult {
                 text: text.into(), is_error, ms: 1, sources: Vec::new(), image: None, seen: None,
             };
@@ -14011,7 +14307,7 @@ mod tests {
         let mut msgs = vec![ChatMsg::text("user", "build it")];
         let run = |tl: &mut ToolLoop, msgs: &mut Vec<ChatMsg>, name: &str, i: u32, text: &str, is_error: bool| {
             let c = tools::ToolCall { name: name.into(), args: serde_json::json!({ "i": i }) };
-            let key = canonical_call(&c);
+            let key = canonical_call(&c, tools::CallFormat::Hermes);
             let r = tools::ToolResult { text: text.into(), is_error, ms: 1, sources: Vec::new(), image: None, seen: None };
             assert!(tl.take_result(&c, &key, name != "wait", r, msgs, &|_| {}, &|_| {}));
         };
@@ -15778,6 +16074,21 @@ mod tests_serve_budget {
         assert!(!msg.contains("GPU memory"), "do not blame the card for node RAM: {msg}");
         assert!(msg.contains("already resident"),
                 "a bigger share cannot buy node RAM, so do not suggest it: {msg}");
+
+        // HOST-SIDE TENSORS: a 33 GB file whose 11 GB table never goes to the
+        // card fits a 31 GB card, and does not without the declaration
+        clear();
+        std::env::set_var("ENCLAVE_VRAM_BYTES", (31 * GB).to_string());
+        assert!(over_budget(&[entry(33 * GB)]).contains_key("qwen3.8-27b-mtp-gguf"));
+        let mut e = entry(33 * GB);
+        e.cfg.host_bytes = Some(11 * GB);
+        assert!(over_budget(&[e]).is_empty(), "22 GB of card weights fit 31 GB of card");
+        // ...and against NODE RAM the whole file still counts
+        std::env::set_var("ENCLAVE_NN_SERVE_BYTES", (30 * GB).to_string());
+        std::env::set_var("ENCLAVE_NN_SERVE_KIND", "RAM");
+        let mut e = entry(33 * GB);
+        e.cfg.host_bytes = Some(11 * GB);
+        assert!(over_budget(&[e]).contains_key("qwen3.8-27b-mtp-gguf"), "host memory is exactly where the table lives");
         clear();
     }
 }

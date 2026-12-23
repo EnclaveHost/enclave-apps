@@ -75,6 +75,24 @@ use crate::http::{self, HttpReq};
 /// `MCP-Protocol-Version` header afterwards, as that revision requires.
 const MCP_VERSION: &str = "2025-06-18";
 
+/// How the model was TRAINED to write a call, which decides how the prompt teaches
+/// one, how the loop writes the model's own calls back into the history, and
+/// what a malformed call is told to rewrite into. A mismatch is not cosmetic:
+/// Qwen4-35B's template teaches the `<function=..><parameter=..>` form, and on
+/// 2026-12-18 a prompt teaching Hermes JSON, with a history rewritten into it,
+/// turned its calls into hybrids of the two (`<function={"command": ...}`) by
+/// the third step of a task, until a run of them ended the turn.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallFormat {
+    /// `<tool_call>{"name": .., "arguments": {..}}</tool_call>` (Qwen2.5 / Qwen3)
+    #[default]
+    Hermes,
+    /// `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`
+    /// (Qwen3-Coder, Qwen3.5+, Qwen4)
+    QwenXml,
+}
+
 #[derive(Deserialize, Clone, Default)]
 pub struct ToolsConfig {
     /// how many tool calls ONE answer may make before the model is told to
@@ -235,6 +253,10 @@ pub struct ToolsConfig {
     /// persisting.
     #[serde(default)]
     pub ledger: Ledger,
+    /// the call syntax the model was trained on (see CallFormat); "hermes"
+    /// unless the deployment says "qwen-xml"
+    #[serde(default)]
+    pub call_format: CallFormat,
     /// the most characters of a ledger block kept (default 2400). What the
     /// model writes past it is cut, and the rules tell it the cap.
     #[serde(default = "default_ledger_chars")]
@@ -730,6 +752,8 @@ pub struct Budget {
     /// the tool whose passing result a persisting answer needs (see
     /// ToolsConfig::verify)
     pub verify: Option<String>,
+    /// the call syntax the prompt teaches and the history records
+    pub format: CallFormat,
 }
 
 impl Budget {
@@ -748,6 +772,7 @@ impl Budget {
             max_agent_depth: default_max_agent_depth(),
             ledger: Ledger::Off,
             verify: None,
+            format: CallFormat::Hermes,
         }
     }
 
@@ -954,6 +979,7 @@ impl ToolsConfig {
             max_agent_depth: self.max_agent_depth.max(1),
             ledger: self.ledger,
             verify: self.verify.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+            format: self.call_format,
         };
         match req {
             Some(serde_json::Value::Bool(p)) => b.persist = *p,
@@ -2039,7 +2065,7 @@ pub fn system_block(tools: &[Tool], b: &Budget) -> String {
 
 /// Stable tool definitions and call budget, before the optional Loop instructions.
 pub fn system_block_prefix(tools: &[Tool], b: &Budget) -> String {
-    let mut s = signatures(tools);
+    let mut s = signatures_as(tools, b.format);
     s.push_str(&format!(
         "Rules for this app: the call is executed by the server and its result comes back in a \
          <tool_response> block; wait for it rather than inventing one. Call ONLY the functions \
@@ -2186,7 +2212,7 @@ pub fn merge_registries(server: &[Tool], client: &[Tool]) -> Vec<Tool> {
 /// budget is the one place the split leaks, because it bounds only the server's
 /// half; the client owns its own loop and its own limit.
 pub fn merged_system_block(tools: &[Tool], b: &Budget, require: Option<&str>) -> String {
-    let mut s = signatures(tools);
+    let mut s = signatures_as(tools, b.format);
     s.push_str(&format!(
         "Rules for this app: after you write a call, STOP - it is executed for you and its \
          result comes back in a <tool_response> block; never invent one. Call ONLY the \
@@ -2203,6 +2229,12 @@ pub fn merged_system_block(tools: &[Tool], b: &Budget, require: Option<&str>) ->
 /// The part both modes share: the signature list, in the format the model was
 /// trained on, and after it the one-line index of any deferred tools.
 fn signatures(tools: &[Tool]) -> String {
+    signatures_as(tools, CallFormat::Hermes)
+}
+
+/// As `signatures`, teaching the call in the syntax the model was trained on.
+/// The qwen-xml text is the Qwen4 template's own, word for word.
+fn signatures_as(tools: &[Tool], fmt: CallFormat) -> String {
     let mut s = String::from(
         "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
@@ -2211,11 +2243,18 @@ fn signatures(tools: &[Tool]) -> String {
         s.push_str(&signature(t));
         s.push('\n');
     }
-    s.push_str(
-        "</tools>\n\nFor each function call, return a json object with function name and \
-         arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n\
-         {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n",
-    );
+    s.push_str(match fmt {
+        CallFormat::Hermes => {
+            "</tools>\n\nFor each function call, return a json object with function name and \
+             arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+             {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n"
+        }
+        CallFormat::QwenXml => {
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n\
+             <function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
+             </parameter>\n</function>\n</tool_call>\n\n"
+        }
+    });
     let deferred: Vec<&Tool> = tools.iter().filter(|t| t.meta.defer).collect();
     if !deferred.is_empty() {
         s.push_str(&format!(
@@ -2458,8 +2497,69 @@ fn is_stub_value(s: &str) -> bool {
 /// by the stop string), a ```json fence, and a bare object that is nothing but
 /// `{"name": ..., "arguments": ...}`. Reasoning inside a <think> block is
 /// skipped: a model that talks through calling a tool has not called it.
+// the registry-free form: the tests' entry point now that the server loop
+// parses against its own tools (parse_calls_for)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_calls(text: &str) -> Vec<ToolCall> {
     parse_calls_for(text, &[])
+}
+
+/// A call as the model should see it in its own history: the syntax it was
+/// taught. A string argument is written as it is, anything else as JSON, the
+/// way the Qwen4 template renders one.
+pub fn render_call(c: &ToolCall, fmt: CallFormat) -> String {
+    match fmt {
+        CallFormat::Hermes => format!(
+            "<tool_call>\n{}\n</tool_call>",
+            serde_json::json!({ "name": c.name, "arguments": c.args })
+        ),
+        CallFormat::QwenXml => {
+            let mut s = format!("<tool_call>\n<function={}>\n", c.name);
+            if let Some(o) = c.args.as_object() {
+                for (k, v) in o {
+                    let v = match v {
+                        serde_json::Value::String(t) => t.clone(),
+                        other => other.to_string(),
+                    };
+                    s.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+                }
+            }
+            s.push_str("</function>\n</tool_call>");
+            s
+        }
+    }
+}
+
+/// What a call that could not be parsed is told to rewrite into. The wrong
+/// shapes are NAMED, because this family does not make one kind of mistake -
+/// it picks between several, and told only the right shape it picks another
+/// wrong one on the retry.
+pub fn malformed_hint(fmt: CallFormat) -> &'static str {
+    match fmt {
+        CallFormat::Hermes => {
+            "This call was NOT run: it could not be parsed. Write it as ONE \
+             JSON object between <tool_call> and </tool_call>, with exactly \
+             two top-level fields, \"name\" and \"arguments\", like this:\n\
+             <tool_call>\n\
+             {\"name\": \"web_search\", \"arguments\": {\"query\": \"what to \
+             search for\"}}\n\
+             </tool_call>\n\
+             Do NOT write <function=name>. Do NOT put the name inside \
+             \"arguments\". Do NOT send \"arguments\" as a quoted string; it \
+             is an object. Always close the tag with </tool_call>. Rewrite \
+             the call in exactly that shape, or answer in prose without one."
+        }
+        CallFormat::QwenXml => {
+            "This call was NOT run: it could not be parsed. Write ONE call in exactly \
+             this format, the function name in the function tag and each argument in \
+             its own parameter tag:\n\
+             <tool_call>\n<function=web_search>\n<parameter=query>\nwhat to search for\n\
+             </parameter>\n</function>\n</tool_call>\n\
+             Do NOT write JSON anywhere in the call: not after <function=, not as the \
+             parameters. Do NOT name a parameter \"arguments\". One call at a time. \
+             Rewrite the call in exactly that shape, or answer in prose without one."
+        }
+    }
 }
 
 /// As `parse_calls`, but with the caller's declared tools on hand so a call
@@ -2491,8 +2591,15 @@ pub fn parse_calls_for(text: &str, tools: &[Tool]) -> Vec<ToolCall> {
     let t = body.trim();
     let inner = strip_fence(t).unwrap_or(t);
     if inner.starts_with('{') && inner.ends_with('}') {
-        if let Some(c) = one_call(inner, tools) {
-            return vec![c];
+        // untagged, the object must NAME itself as a call: a reply that is
+        // only `{"query": ...}` is an answer in JSON, whatever tool it fits
+        let wrapped = serde_json::from_str::<serde_json::Value>(inner).ok().is_some_and(|v| {
+            v.as_object().is_some_and(|o| ["name", "arguments", "parameters", "function"].iter().any(|k| o.contains_key(*k)))
+        });
+        if wrapped {
+            if let Some(c) = one_call(inner, tools) {
+                return vec![c];
+            }
         }
     }
     Vec::new()
@@ -2609,8 +2716,22 @@ fn strip_fence(t: &str) -> Option<&str> {
 fn one_call(chunk: &str, tools: &[Tool]) -> Option<ToolCall> {
     let t = chunk.trim();
     let t = strip_fence(t).unwrap_or(t);
-    if let Some(c) = function_tag_call(t) {
-        return Some(c);
+    // `<function=arguments>\n<parameter=command":"ls","timeout_s":30}},"name":..}`:
+    // the JSON form with its `{"arguments":{"` opener replaced by the two tags
+    // (Qwen4-35B, 2026-12-18). Put the opener back and read it as JSON.
+    if let Some(rest) = t.strip_prefix("<function=arguments>") {
+        if let Some(i) = rest.find("<parameter=") {
+            let body = &rest[i + "<parameter=".len()..];
+            if body.split(['\n', '>']).next().is_some_and(|k| k.contains("\":")) {
+                let rebuilt = format!("{{\"arguments\":{{\"{body}");
+                if let Some(c) = one_call(&rebuilt, tools) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    if let Some(c) = function_tag_call(t).filter(|c| !is_wrapper_word(&c.name)) {
+        return Some(drop_repeated_name(c, tools));
     }
     let v: serde_json::Value = serde_json::from_str(t)
         .ok()
@@ -2645,6 +2766,15 @@ fn one_call(chunk: &str, tools: &[Tool]) -> Option<ToolCall> {
             balanced_end(rest)
                 .and_then(|end| serde_json::from_str(&rest[..end]).ok())
                 .or_else(|| close_truncated(rest).and_then(|r| serde_json::from_str(&r).ok()))
+        })
+        .or_else(|| {
+            // ...and an object the model abandoned for the tag form halfway:
+            // `{"arguments":{"command": ..}` then `</parameter><parameter=name>
+            // machine_run</parameter></function>` (Qwen4-35B, 2026-12-18). The
+            // object ends where the first tag begins; close it there.
+            let rest = &t[t.find('{')?..];
+            let cut = ["\n</parameter>", "\n<parameter=", "</function>"].iter().filter_map(|m| rest.find(m)).min()?;
+            close_truncated(&rest[..cut]).and_then(|r| serde_json::from_str(&r).ok())
         })?;
     // OpenAI's OWN nesting, `{"function": {"name": ..., "arguments": ...}}`,
     // carries both halves, so unwrap it before reading either.
@@ -2652,7 +2782,14 @@ fn one_call(chunk: &str, tools: &[Tool]) -> Option<ToolCall> {
         Some(f) if f.is_object() => f.clone(),
         _ => v,
     };
+    // `<function={"command": "ls"}`: the object after the tag is the ARGUMENTS,
+    // with no wrapper at all (Qwen4-35B, 2026-12-18, mid-task once its history
+    // showed it JSON). Read it as the arguments; the name comes from the tools.
+    let bare_args = v.as_object().is_some_and(|o| {
+        !o.is_empty() && !["name", "arguments", "parameters", "function"].iter().any(|k| o.contains_key(*k))
+    });
     let mut args = match v.get("arguments").or_else(|| v.get("parameters")) {
+        _ if bare_args => v.clone(),
         // double-encoded arguments, which this family emits too: the object
         // arrives as a STRING of JSON. Truncation hits that inner document the
         // same way it hits the outer one, so it gets the same repair.
@@ -2693,7 +2830,32 @@ fn one_call(chunk: &str, tools: &[Tool]) -> Option<ToolCall> {
     if name.is_empty() {
         return None;
     }
-    Some(ToolCall { name, args })
+    Some(drop_repeated_name(ToolCall { name, args }, tools))
+}
+
+/// `{"arguments": {"command": .., "name": "machine_run"}, "name": "machine_run"}`,
+/// or `<parameter=name>machine_run</parameter>` in the tag form: the name written
+/// twice. The copy among the arguments is not an argument unless the tool's
+/// schema declares one called `name`.
+fn drop_repeated_name(mut c: ToolCall, tools: &[Tool]) -> ToolCall {
+    let declares_name = tools.iter().any(|t| {
+        t.name == c.name && t.parameters.get("properties").and_then(|p| p.get("name")).is_some()
+    });
+    if !declares_name {
+        if let Some(o) = c.args.as_object_mut() {
+            if o.get("name").and_then(|n| n.as_str()).map(str::trim) == Some(c.name.as_str()) {
+                o.remove("name");
+            }
+        }
+    }
+    c
+}
+
+/// A key of the JSON call form that a garbled tag can leave where a function
+/// name belongs (`<function=arguments>`). No real tool is called this, and
+/// running one would only fail with "no tool named arguments".
+fn is_wrapper_word(n: &str) -> bool {
+    matches!(n, "arguments" | "parameters" | "name" | "function")
 }
 
 /// The function name out of a `<function...>` tag's interior, in every
@@ -2744,6 +2906,19 @@ fn function_tag_call(t: &str) -> Option<ToolCall> {
     let Some(name) = tag_name(name) else {
         return None;
     };
+    // The family's NATIVE form carries the arguments as tags, not as an object:
+    //   <function=machine_run>
+    //   <parameter=command>
+    //   uname -r
+    //   </parameter>
+    //   </function>
+    // Qwen4-35B writes exactly this on a plain (unmasked) engine, whatever the
+    // prompt showed it (2026-12-17: every call arrived with its name and NO
+    // arguments, and the tool answered `"command" is required`). Read the tags
+    // first; an object after the tag is the older welded shapes below.
+    if let Some(args) = parameter_tag_args(after) {
+        return Some(ToolCall { name: name.to_string(), args });
+    }
     let args = after
         .find('{')
         .map(|i| &after[i..])
@@ -2751,6 +2926,36 @@ fn function_tag_call(t: &str) -> Option<ToolCall> {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     Some(ToolCall { name: name.to_string(), args })
+}
+
+/// `<parameter=key>value</parameter>` pairs, as an arguments object; None when
+/// there is not one complete pair. The value is the text between the tags with
+/// the one newline the form puts on each side removed. It stays a string unless
+/// it is unmistakably a number, an object or an array (a count, a list): a
+/// command that happens to read `true` or `null` must stay the command.
+fn parameter_tag_args(after: &str) -> Option<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    let mut rest = after;
+    while let Some(i) = rest.find("<parameter=") {
+        let tail = &rest[i + "<parameter".len()..];   // tag_name wants the `=` as its introducer
+        let (key, body) = tail.split_once('>')?;
+        let key = tag_name(key)?;
+        // the last value may be cut off by the stop string or the budget
+        let (value, next) = match body.find("</parameter>") {
+            Some(e) => (&body[..e], &body[e + "</parameter>".len()..]),
+            None => (body.split("</function>").next().unwrap_or(body), ""),
+        };
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let t = value.trim();
+        let typed = match serde_json::from_str::<serde_json::Value>(t) {
+            Ok(v) if v.is_number() || v.is_object() || v.is_array() => v,
+            _ => serde_json::Value::String(value.to_string()),
+        };
+        obj.insert(key.to_string(), typed);
+        rest = next;
+    }
+    (!obj.is_empty()).then_some(serde_json::Value::Object(obj))
 }
 
 /// Close a JSON object the token budget cut off, or None when nothing is open.
@@ -4411,6 +4616,95 @@ mod tests {
         assert!(parse_calls_for(raw, &reg).is_empty());
     }
 
+    // ---- qwen-xml call format and the Qwen4-35B hybrids of 2026-12-18 ----
+
+    fn machine_reg() -> Vec<Tool> {
+        vec![
+            client_tool("machine_run", &["command", "timeout_s"], &["command"]),
+            client_tool("web_search", &["query"], &["query"]),
+        ]
+    }
+
+    #[test]
+    fn qwen_xml_teaches_and_records_the_tag_form() {
+        let reg = machine_reg();
+        let block = signatures_as(&reg, CallFormat::QwenXml);
+        assert!(block.contains("use exactly this format"), "{block}");
+        assert!(block.contains("<function={function-name}>"));
+        assert!(!block.contains("return a json object"), "no Hermes instruction beside it");
+        // the default is unchanged
+        assert!(signatures(&reg).contains("return a json object"));
+        let c = ToolCall { name: "machine_run".into(), args: serde_json::json!({ "command": "ls -la /tmp 2>&1 | head", "timeout_s": 30 }) };
+        let xml = render_call(&c, CallFormat::QwenXml);
+        assert!(xml.starts_with("<tool_call>\n<function=machine_run>\n"), "{xml}");
+        assert!(xml.contains("<parameter=command>\nls -la /tmp 2>&1 | head\n</parameter>"), "{xml}");
+        assert!(!xml.contains('{'), "no JSON in the recorded call: {xml}");
+        // what the history records, the parser reads back exactly
+        let back = parse_calls(&xml);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].name, "machine_run");
+        assert_eq!(back[0].args, c.args);
+        assert!(malformed_hint(CallFormat::QwenXml).contains("<function=web_search>"));
+        assert!(!malformed_hint(CallFormat::QwenXml).contains("Do NOT write <function=name>"));
+    }
+
+    #[test]
+    fn the_35b_hybrids_of_2026_12_18_parse() {
+        let reg = machine_reg();
+        let cases: &[(&str, &str)] = &[
+            // the arguments object straight after the tag, no name; a `>` inside the command
+            ("<tool_call>\n<function={\"command\":\"cd /x && tail -5 train.log 2>/dev/null | cut -c1-200\"}\n</parameter>\n</function>",
+             "cd /x && tail -5 train.log 2>/dev/null | cut -c1-200"),
+            // the whole JSON call after `<function=`
+            ("<tool_call>\n<function={\"name\":\"machine_run\",\"arguments\":{\"command\":\"ls 2>&1\"}}", "ls 2>&1"),
+            // ... and after `<function` with no `=`, keys swapped
+            ("<tool_call>\n<function{\"arguments\":{\"command\":\"echo hi\"},\"name\":\"machine_run\"}", "echo hi"),
+            // the JSON opener replaced by the two tags
+            ("<tool_call>\n<function=arguments>\n<parameter=command\":\"nvidia-smi -q 2>&1; echo ok\",\"timeout_s\":30}},\"name\":\"machine_run\"}",
+             "nvidia-smi -q 2>&1; echo ok"),
+            // unterminated, the budget cut it
+            ("<tool_call>\n<function={\"command\":\"ps -eo pid | head\"}", "ps -eo pid | head"),
+            // JSON arguments, then the name as a parameter tag
+            ("<tool_call>\n{\"arguments\":{\"command\":\"wc -l < a.jsonl\",\"timeout_s\":40}\n</parameter>\n<parameter=name>\nmachine_run\n</parameter>\n</function>",
+             "wc -l < a.jsonl"),
+        ];
+        for (raw, want) in cases {
+            let c = parse_calls_for(raw, &reg);
+            assert_eq!(c.len(), 1, "{raw}");
+            assert_eq!(c[0].name, "machine_run", "{raw}");
+            assert_eq!(c[0].args["command"], *want, "{raw}");
+            assert!(c[0].args.get("name").is_none(), "{raw}");
+        }
+        let c = parse_calls_for("<tool_call>\n<function=arguments>\n<parameter=command\":\"ls\",\"timeout_s\":30}},\"name\":\"machine_run\"}", &reg);
+        assert_eq!(c[0].args["timeout_s"], 30);
+    }
+
+    #[test]
+    fn a_name_written_twice_is_not_an_argument() {
+        let reg = machine_reg();
+        let raw = "<tool_call>\n{\"arguments\":{\"command\":\"ls\",\"name\":\"machine_run\"},\"name\":\"machine_run\"}";
+        let c = parse_calls_for(raw, &reg);
+        assert_eq!(c[0].name, "machine_run");
+        assert_eq!(c[0].args, serde_json::json!({ "command": "ls" }));
+        let xml = "<tool_call>\n<function=machine_run>\n<parameter=command>\nls\n</parameter>\n<parameter=name>\nmachine_run\n</parameter>\n</function>";
+        assert_eq!(parse_calls_for(xml, &reg)[0].args, serde_json::json!({ "command": "ls" }));
+        // a tool that really takes a `name` keeps it
+        let named = [client_tool("lookup", &["name"], &["name"])];
+        let c = parse_calls_for("<tool_call>{\"name\":\"lookup\",\"arguments\":{\"name\":\"lookup\"}}</tool_call>", &named);
+        assert_eq!(c[0].args["name"], "lookup");
+    }
+
+    #[test]
+    fn an_untagged_reply_of_bare_arguments_is_an_answer() {
+        // a reply that IS a JSON object fitting a tool's arguments is the user's
+        // JSON, not a call; only a <tool_call> tag makes bare arguments a call
+        let reg = machine_reg();
+        assert!(parse_calls_for("{\"query\": \"rust borrow checker\"}", &reg).is_empty());
+        assert!(parse_calls_for("```json\n{\"command\": \"ls\"}\n```", &reg).is_empty());
+        let c = parse_calls_for("<tool_call>{\"query\": \"rust borrow checker\"}</tool_call>", &reg);
+        assert_eq!(c[0].name, "web_search");
+    }
+
     #[test]
     fn a_nameless_call_with_undeclared_keys_is_not_guessed() {
         let reg = [client_tool("write", &["filePath", "content"], &["filePath"])];
@@ -5987,13 +6281,13 @@ mod tests {
         }))
         .unwrap();
         let b = cfg.budget(None);
-        assert_eq!(b, Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60 });
+        assert_eq!(b, Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60, format: CallFormat::Hermes });
         assert!(cfg.budget(Some(&serde_json::json!(true))).persist);
         assert!(!cfg.budget(Some(&serde_json::json!(false))).persist);
         let b = cfg.budget(Some(&serde_json::json!({ "max_calls": 8, "max_seconds": 600 })));
-        assert_eq!(b, Budget { max_calls: 8, max_seconds: 600, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60 });
+        assert_eq!(b, Budget { max_calls: 8, max_seconds: 600, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60, format: CallFormat::Hermes });
         let b = cfg.budget(Some(&serde_json::json!({ "max_calls": 999, "max_seconds": 99999, "persist": false })));
-        assert_eq!(b, Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60 });
+        assert_eq!(b, Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 60, format: CallFormat::Hermes });
         // zero is not a budget: the loop would refuse its first call
         let b = cfg.budget(Some(&serde_json::json!({ "max_calls": 0, "max_seconds": 0 })));
         assert_eq!((b.max_calls, b.max_seconds), (1, 1));
@@ -6046,7 +6340,7 @@ mod tests {
         assert_eq!(b.max_agents, 0);
         // the persisting rules point at it when it is there
         let with = vec![tool("run_tests"), tool(AGENT_TOOL)];
-        let rules = system_block(&with, &Budget { max_calls: 8, max_seconds: 600, persist: true, max_agents: 4, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0 });
+        let rules = system_block(&with, &Budget { max_calls: 8, max_seconds: 600, persist: true, max_agents: 4, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0, format: CallFormat::Hermes });
         assert!(rules.contains("spawn_agent"), "{rules}");
     }
 
@@ -6055,20 +6349,20 @@ mod tests {
     #[test]
     fn the_rules_follow_the_budget() {
         let list = vec![tool("run_tests")];
-        let quick = system_block(&list, &Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0 });
+        let quick = system_block(&list, &Budget { max_calls: 32, max_seconds: 1800, persist: false, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0, format: CallFormat::Hermes });
         assert!(quick.contains("at most 32 calls"), "{quick}");
         assert!(quick.contains("30 minutes of wall-clock time"), "{quick}");
         assert!(quick.contains("stop calling and write the answer"), "{quick}");
         assert!(!quick.contains("WORKING TO A CHECK"), "{quick}");
-        let persist = system_block(&list, &Budget { max_calls: 32, max_seconds: 1800, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0 });
+        let persist = system_block(&list, &Budget { max_calls: 32, max_seconds: 1800, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0, format: CallFormat::Hermes });
         assert!(persist.contains("WORKING TO A CHECK"), "{persist}");
         assert!(persist.contains("keep going until the check passes"), "{persist}");
         assert!(!persist.contains("call wait"), "{persist}");
         let with_wait = vec![tool("run_tests"), tool("wait")];
-        let persist = system_block(&with_wait, &Budget { max_calls: 32, max_seconds: 1800, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0 });
+        let persist = system_block(&with_wait, &Budget { max_calls: 32, max_seconds: 1800, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0, format: CallFormat::Hermes });
         assert!(persist.contains("call wait rather than polling"), "{persist}");
         // the merged block (client tools beside ours) carries the same rule
-        let merged = merged_system_block(&with_wait, &Budget { max_calls: 4, max_seconds: 120, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0 }, None);
+        let merged = merged_system_block(&with_wait, &Budget { max_calls: 4, max_seconds: 120, persist: true, max_agents: 0, max_agent_depth: 3, ledger: Ledger::Off, verify: None, max_failed: 5, max_repeats: 3, cooldown_s: 0, format: CallFormat::Hermes }, None);
         assert!(merged.contains("this server runs: You may make at most 4 calls"), "{merged}");
         assert!(merged.contains("has 2 minutes of wall-clock time"), "{merged}");
         assert!(merged.contains("After 5 failed calls in a row"), "{merged}");
@@ -6690,4 +6984,18 @@ mod chat_session_tests {
         let b = Budget::calls(8);
         assert_eq!(system_block(&reg.tools, &b), system_block(&without.tools, &b));
     }
+    #[test]
+    fn native_parameter_tags_carry_the_arguments() {
+        let c = parse_calls("<tool_call>\n<function=machine_run>\n<parameter=command>\ncat /tmp/x.txt\n</parameter>\n<parameter=timeout_s>\n30\n</parameter>\n</function>\n</tool_call>");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "machine_run");
+        assert_eq!(c[0].args, serde_json::json!({ "command": "cat /tmp/x.txt", "timeout_s": 30 }));
+        // a command that reads like a JSON literal stays the command, and a cut-off last value is kept
+        let c = parse_calls("<tool_call>\n<function=machine_run>\n<parameter=command>\ntrue");
+        assert_eq!(c[0].args, serde_json::json!({ "command": "true" }));
+        // the welded object shape still reads as before
+        let c = parse_calls("<tool_call><function=read>, \"arguments\": {\"filePath\": \"a\"}}</tool_call>");
+        assert_eq!(c[0].name, "read");
+    }
+
 }
