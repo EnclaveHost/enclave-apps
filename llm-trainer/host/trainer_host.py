@@ -202,6 +202,18 @@ def unit_active(unit):
     return sh(["systemctl", "--user", "is-active", "--quiet", unit]).returncode == 0
 
 
+def unit_running(unit, checks=3, gap=2.0):
+    """Is a job's unit still running? Ended only after `checks` inactive readings `gap` seconds apart: one
+    `systemctl is-active` that failed while systemd was busy (an eyesoff restart, 2026-12-23) ended the watch on a
+    training that was still running at step 319 of 1,771, and the job was failed with no final checkpoint."""
+    for i in range(checks):
+        if unit_active(unit):
+            return True
+        if i + 1 < checks:
+            time.sleep(gap)
+    return False
+
+
 def borrow(job):
     """Stop the engine copy on the card (if it runs) and wait until the card is free. Records what to give back."""
     eng = engine_launch()
@@ -412,7 +424,7 @@ def teacher_pass(job, d, unit, c):
             # the teacher's ggml CUDA backend is a plugin; its CUDA runtime is found through the configured environment
             *[x for k, v in (t.get("env") or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k) for x in ("-E", f"{k}={v}")],
             "--working-directory", d, *args], check=True)
-        while unit_active(tu):
+        while unit_running(tu):
             if job.get("stop"):
                 sh(["systemctl", "--user", "stop", tu], timeout=120)
                 raise InterruptedError()
@@ -515,7 +527,7 @@ def run_job(job):
                     "-p", "MemorySwapMax=0", "-p", f"StandardOutput=file:{os.path.join(d, 'train.log')}",
                     "-p", f"StandardError=file:{os.path.join(d, 'train.log')}", "-E", f"CUDA_VISIBLE_DEVICES={c[0]}",
                     "-E", "PYTHONUNBUFFERED=1", "--working-directory", d, *train], check=True)
-                while unit_active(unit):
+                while unit_running(unit):
                     if job.get("stop"):
                         sh(["systemctl", "--user", "stop", unit], timeout=120)
                         raise InterruptedError()
