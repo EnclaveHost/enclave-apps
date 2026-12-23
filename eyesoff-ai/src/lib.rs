@@ -351,6 +351,14 @@ fn volume_file(
     what: &str,
 ) -> Result<Vec<u8>, String> {
     let root = PathBuf::from(MODELS_ROOT).join(&cfg.model_volume);
+    // an absolute explicit path names its file wherever it lives (a sibling volume): it needs no volume of this
+    // entry's own, which a model generated outside the guest (backend "upstream") does not have
+    if let Some(abs) = explicit.as_deref().filter(|r| r.starts_with('/')) {
+        let p = PathBuf::from(abs);
+        if p.is_file() {
+            return std::fs::read(&p).map_err(|e| format!("reading {}: {e}", p.display()));
+        }
+    }
     if !root.is_dir() {
         let have = attached_volumes();
         return Err(format!(
@@ -498,10 +506,23 @@ fn available_models(raw: &serde_json::Value) -> Vec<ModelEntry> {
             None => continue,
         };
         let Ok(cfg) = config::resolve_entry(raw, &vol, entry) else { continue };
+        if cfg.backend == "upstream" { continue } // listed below, by name
         let Some(bytes) = weights_size(&cfg) else { continue };
         out.push(ModelEntry { volume: vol, bytes, cfg });
     }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.volume.cmp(&b.volume)));
+    // models an engine outside the guest generates for (backend "upstream"): keyed by name, no weights here, so they
+    // come after every model this deployment holds and are never the default
+    let mut upstream: Vec<ModelEntry> = catalog
+        .into_iter()
+        .flatten()
+        .filter(|(_, e)| e.get("backend").and_then(|b| b.as_str()) == Some("upstream"))
+        .filter_map(|(key, e)| config::resolve_entry(raw, key, e.clone()).ok().map(|cfg| (key, cfg)))
+        .filter(|(_, cfg)| cfg.upstream.as_deref().is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")))
+        .map(|(key, cfg)| ModelEntry { volume: key.clone(), bytes: 0, cfg })
+        .collect();
+    upstream.sort_by(|a, b| a.volume.cmp(&b.volume));
+    out.extend(upstream);
     out
 }
 
@@ -3515,6 +3536,9 @@ fn generate(
     emit: &dyn Fn(&str) -> bool,
     status: &dyn Fn(&str) -> bool,
 ) -> Result<GenStats, String> {
+    if cfg.backend == "upstream" {
+        return generate_upstream(cfg, tok, prompt, tname, p, emit, status);
+    }
     let mut ans = Answer {
         out: TextOut::new(tok, emit, &p.stop_strings),
         think: ThinkGuard::new(p.think_budget, p.think_open, tok),
@@ -3575,6 +3599,195 @@ fn generate(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The prompt's text, special tokens spelled out: what an engine outside the guest tokenizes again (`raw`).
+fn tok_text(tok: &Tok, ids: &[u32]) -> Result<String, String> {
+    match tok {
+        Tok::Local(t) => t.decode(ids, false).map_err(|e| format!("detokenize: {e}")),
+        Tok::Host { pieces, offsets, .. } => {
+            let mut b = Vec::new();
+            for &id in ids {
+                let i = id as usize;
+                let (Some(&a), Some(&z)) = (offsets.get(i), offsets.get(i + 1)) else {
+                    return Err(format!("token {id} is outside the piece table"));
+                };
+                b.extend_from_slice(&pieces[a as usize..z as usize]);
+            }
+            Ok(String::from_utf8_lossy(&b).into_owned())
+        }
+    }
+}
+
+/// Where the last `n` bytes of `s` start, walked back to a char boundary: slicing at a raw byte offset panics inside
+/// a multi-byte character.
+fn tail_start(s: &str, n: usize) -> usize {
+    let mut from = s.len().saturating_sub(n);
+    while !s.is_char_boundary(from) {
+        from -= 1;
+    }
+    from
+}
+
+/// The upstream engine's model list (GET /v1/models): that it answers, and that it serves this entry's model.
+fn upstream_models(cfg: &AppConfig) -> Result<Vec<String>, String> {
+    let base = cfg.upstream.as_deref().ok_or("this model names no upstream engine")?.trim_end_matches('/');
+    let url = format!("{base}/v1/models");
+    let r = http::request(http::HttpReq::get(&url).timeout(20))?;
+    if r.status != 200 {
+        return Err(format!("the engine outside the enclave answered {} on /v1/models", r.status));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| format!("the engine's model list: {e}"))?;
+    let ids: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+    let want = cfg.upstream_model.as_deref().unwrap_or(&cfg.name);
+    if !ids.iter().any(|i| i == want) {
+        return Err(format!("the engine outside the enclave serves {ids:?}, not {want}"));
+    }
+    Ok(ids)
+}
+
+/// One answer from an engine outside the guest (backend "upstream", see config.rs): the prompt this app built,
+/// special tokens and all, goes to its Ollama-style `/api/generate` with `raw: true`, and the reply streams back as
+/// text into the same `emit` every other path feeds, so tool calls, reasoning and the stop strings are read exactly
+/// as they are from a model in the guest. The engine samples (temperature, top-p, top-k, the stop strings, the
+/// token cap) and ends on the model's own end-of-turn token.
+///
+/// The think budget is kept as the guest's own decode keeps it (ThinkGuard): once the reply has spent
+/// `think_budget` tokens inside an open reasoning block, the stream is cut, THINK_CLOSE_TEXT is written after what
+/// came, and a second request continues from the prompt plus everything so far, so the answer starts. Not done
+/// here: speculative decoding by this app (the engine drafts on its own) and images (text only).
+fn generate_upstream(
+    cfg: &AppConfig,
+    tok: &Tok,
+    prompt: &Prompt,
+    tname: &str,
+    p: &GenParams,
+    emit: &dyn Fn(&str) -> bool,
+    status: &dyn Fn(&str) -> bool,
+) -> Result<GenStats, String> {
+    let base = cfg.upstream.as_deref().ok_or("this model names no upstream engine")?.trim_end_matches('/');
+    let ids = prompt
+        .text_only()
+        .ok_or("this model runs on an engine outside the enclave and takes text only: attach no picture")?;
+    let prompt_text = tok_text(tok, ids)?;
+    if !status("sending the conversation to the engine outside the enclave - unmasked, as with Shield off") {
+        return Err("client disconnected".into());
+    }
+    let model = cfg.upstream_model.clone().unwrap_or_else(|| cfg.name.clone());
+    let url = format!("{base}/api/generate");
+    let t0 = now_ms();
+    // everything the reply has produced, emitted as it came: the continuation after a forced close starts from it
+    let mut text_out = String::new();
+    let (mut first_ms, mut tokens, mut prompt_tokens, mut done_reason) = (None::<u128>, 0usize, ids.len(), String::new());
+    // inside an open reasoning block: the prompt opened one, or the engine hands its reasoning back apart
+    let mut reasoning = p.think_open;
+    let (mut think_tokens, mut forced) = (0usize, false);
+    loop {
+        let mut options = serde_json::json!({
+            "num_predict": p.max_new.saturating_sub(tokens).max(1), "temperature": p.sample.temperature,
+            "top_p": p.sample.top_p, "top_k": p.sample.top_k, "stop": p.stop_strings,
+        });
+        // only a penalty that changes something: the engine drafts (MTP) only with plain sampling
+        if p.sample.rep_penalty != 1.0 {
+            options["repeat_penalty"] = serde_json::json!(p.sample.rep_penalty);
+            options["repeat_last_n"] = serde_json::json!(p.sample.rep_window);
+        }
+        let body = serde_json::json!({"model": model, "prompt": format!("{prompt_text}{text_out}"), "raw": true,
+                                      "stream": true, "options": options});
+        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let (mut line, mut failed, budget_hit, mut sep_think) = (Vec::<u8>::new(), None::<String>, std::cell::Cell::new(false), false);
+        let mut on_line = |l: &[u8], out: &mut String| -> bool {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(l) else { return true };
+            if let Some(e) = v["error"].as_str() {
+                failed = Some(e.chars().take(300).collect());
+                return false;
+            }
+            if first_ms.is_none() {
+                first_ms = Some(now_ms() - t0);
+            }
+            let mut piece = String::new();
+            if let Some(th) = v["thinking"].as_str().filter(|t| !t.is_empty()) {
+                sep_think = true;
+                reasoning = true;
+                piece.push_str(th);
+            }
+            if let Some(r) = v["response"].as_str().filter(|t| !t.is_empty()) {
+                if sep_think {
+                    // the engine split the reasoning off: close it where the model did
+                    sep_think = false;
+                    piece.push_str(THINK_CLOSE_TEXT);
+                }
+                piece.push_str(r);
+            }
+            if !piece.is_empty() {
+                let from = tail_start(out, THINK_CLOSE.len());
+                out.push_str(&piece);
+                if !emit(&piece) { return false; }
+                if reasoning {
+                    if out[from..].contains(THINK_CLOSE) {
+                        reasoning = false;
+                    } else {
+                        think_tokens += 1;
+                        if p.think_budget > 0 && think_tokens >= p.think_budget && !forced {
+                            budget_hit.set(true);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if v["done"].as_bool() == Some(true) {
+                tokens += v["eval_count"].as_u64().unwrap_or(0) as usize;
+                if let Some(n) = v["prompt_eval_count"].as_u64() { prompt_tokens = n as usize; }
+                done_reason = v["done_reason"].as_str().unwrap_or("stop").to_string();
+            }
+            true
+        };
+        let res = http::request_stream(
+            http::HttpReq::post(&url, &bytes).header("content-type", b"application/json").timeout(600),
+            &mut |chunk| {
+                for &b in chunk {
+                    if b == b'\n' {
+                        let l = std::mem::take(&mut line);
+                        if !l.is_empty() && !on_line(&l, &mut text_out) { return false; }
+                    } else {
+                        line.push(b);
+                    }
+                }
+                true
+            },
+        );
+        if !line.is_empty() && !budget_hit.get() {
+            let l = std::mem::take(&mut line);
+            on_line(&l, &mut text_out);
+        }
+        if let Some(e) = failed {
+            return Err(format!("the engine outside the enclave: {e}"));
+        }
+        if budget_hit.get() {
+            // the cut stream's tokens are not counted by the engine's final line: count what came
+            tokens += think_tokens;
+            forced = true;
+            reasoning = false;
+            text_out.push_str(THINK_CLOSE_TEXT);
+            if !emit(THINK_CLOSE_TEXT) {
+                return Err("client disconnected".into());
+            }
+            if tokens >= p.max_new {
+                done_reason = "length".into();
+                break;
+            }
+            continue;
+        }
+        res?;
+        break;
+    }
+    let prefill_ms = first_ms.unwrap_or(0);
+    Ok(GenStats {
+        target: tname.to_string(), prompt_tokens, tokens, ids: Vec::new(), load_ms: 0, prefill_ms,
+        decode_ms: now_ms() - t0 - prefill_ms,
+        finish_reason: if done_reason == "length" { "length" } else { "stop" },
+        text: text_out, drafted: 0, accepted: 0, think_forced: forced, images: 0, image_pos: 0,
+    })
 }
 
 /// What an answer has produced so far. generate() owns it and lends it to
@@ -9967,6 +10180,10 @@ fn gen_params(
 }
 
 fn targets_for(cfg: &AppConfig, mode: &str) -> Vec<(ExecutionTarget, &'static str)> {
+    // the engine outside the guest picks its own devices; one attempt, named for what it is
+    if cfg.backend == "upstream" {
+        return vec![(ExecutionTarget::Gpu, "the engine outside the enclave")];
+    }
     // ggml ignores the execution target entirely (the model is host-preloaded,
     // device offload is the node env's call), so auto mode's CPU retry would
     // just repeat the SAME failed attempt relabeled "cpu:" — the misleading
@@ -11622,6 +11839,12 @@ fn warm_probe(cfg: &AppConfig, sess: &mut Session, warm_tok: u32) -> Result<(), 
 }
 
 fn warm_one(cfg: &AppConfig, mode: &str) -> Result<(String, u64, u64), String> {
+    if cfg.backend == "upstream" {
+        // nothing to load in the guest: warm means the engine answers
+        let t0 = now_ms();
+        upstream_models(cfg)?;
+        return Ok(("the engine outside the enclave".into(), (now_ms() - t0) as u64, 0));
+    }
     let warm_tok = cfg.eos.first().copied().unwrap_or(0);
     let mut last_err = String::new();
     for (target, tname) in targets_for(cfg, mode) {
@@ -11681,6 +11904,10 @@ fn startup_prefix_variants() -> Vec<(&'static str, serde_json::Value)> {
 
 fn warm_prefix_plan(cfg: &AppConfig, mode: &str, switches: Option<&serde_json::Value>, caller: Option<&str>,
                     tick: &dyn Fn(&str) -> bool) -> serde_json::Value {
+    if cfg.backend == "upstream" {
+        // the engine outside the guest keeps its own prefix cache; there is no session here to park on
+        return serde_json::json!({"parked": false, "complete": true, "skipped": "an engine outside the enclave keeps its own prefix cache"});
+    }
     let start = now_ms();
     let plan = switches.map_or_else(startup_prefix_variants, |v| vec![("selected", v.clone())]);
     let planned = plan.len();
@@ -12983,6 +13210,47 @@ mod tests {
             "model":{"type":"WordLevel","vocab":{"[UNK]":0,"before":1,"after":2,"caption":3,
             "this":4,"no":5,"pictures":6,"here":7,"slot":8},"unk_token":"[UNK]"}}"#;
         Tok::Local(Tokenizer::from_bytes(json.as_bytes()).expect("test tokenizer"))
+    }
+
+    #[test]
+    fn upstream_models_are_listed_by_name_after_held_models_and_need_an_http_engine() {
+        // no volume attached: only the upstream entries can be listed, and only those naming an http(s) engine
+        let mut raw: serde_json::Value = serde_json::from_slice(config::APP_CONFIG_JSON).expect("embedded config is JSON");
+        raw["models"] = serde_json::from_str(r#"{"zz-ruby":{"backend":"upstream","name":"qwen4-35b-a3b-ruby","upstream":"http://ruby:80",
+                                 "upstream_model":"qwen4-35b-a3b","tokenizer":"local"},
+                      "aa-bad":{"backend":"upstream","name":"bad","upstream":"ftp://ruby"},
+                      "aa-none":{"backend":"upstream","name":"none"}}"#).unwrap();
+        let held = attached_volumes();
+        let all = available_models(&raw);
+        let up: Vec<&ModelEntry> = all.iter().filter(|e| e.cfg.backend == "upstream").collect();
+        assert_eq!(up.len(), 1, "only the entry with an http engine");
+        assert_eq!((up[0].volume.as_str(), up[0].cfg.name.as_str(), up[0].bytes), ("zz-ruby", "qwen4-35b-a3b-ruby", 0));
+        assert_eq!(up[0].cfg.upstream.as_deref(), Some("http://ruby:80"));
+        assert_eq!(up[0].cfg.upstream_model.as_deref(), Some("qwen4-35b-a3b"));
+        // never the default: after every model the deployment holds
+        assert!(all.iter().position(|e| e.cfg.backend == "upstream").unwrap() >= all.len() - 1 || held.is_empty());
+        assert_eq!(targets_for(&up[0].cfg, "auto").len(), 1);
+    }
+
+    #[test]
+    fn tail_start_never_lands_inside_a_character() {
+        assert_eq!(tail_start("abc", 8), 0);
+        assert_eq!(tail_start("abcdef", 2), 4);
+        // the offset falls inside the 3-byte dash: back to where the dash starts
+        assert_eq!(tail_start("ab\u{2014}cd", 3), 2);
+        assert_eq!(&"ab\u{2014}cd"[tail_start("ab\u{2014}cd", 4)..], "\u{2014}cd");
+    }
+
+    #[test]
+    fn tok_text_spells_the_prompt_back_from_either_tokenizer() {
+        let t = test_tokenizer();
+        assert_eq!(tok_text(&t, &[4, 7]).unwrap(), "this here");
+        // the host's piece table: specials are pieces like any other, so they come back as text
+        let pieces = b"<|im_start|>user\nhi".to_vec();
+        let host = Tok::Host { enc: std::cell::RefCell::new(None), pieces, offsets: vec![0, 12, 17, 19], think_close: vec![],
+            assistant_open: vec![], volume: String::new() };
+        assert_eq!(tok_text(&host, &[0, 1, 2]).unwrap(), "<|im_start|>user\nhi");
+        assert!(tok_text(&host, &[3]).is_err(), "an id past the table is refused, not read out of bounds");
     }
 
     /// The app's own embedded defaults, which is what a deployment starts from.
