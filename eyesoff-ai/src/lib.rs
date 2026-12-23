@@ -3418,6 +3418,20 @@ impl LoopGuard {
     }
 }
 
+/// Why a reasoning block was closed for the model: what the reader sees in the status line.
+fn think_close_note(by_loop: bool, budget: usize) -> String {
+    if by_loop {
+        return "the reasoning block was repeating itself - closing it so the answer can \
+                start, instead of ending the reply with nothing but thinking in it"
+            .to_string();
+    }
+    format!(
+        "the think budget of {} tokens is spent and the reasoning block is still open - \
+         closing it so the answer can start",
+        budget
+    )
+}
+
 struct ThinkGuard {
     budget: usize, // 0 = uncapped; the block is still TRACKED
     open: bool,
@@ -3495,16 +3509,7 @@ impl ThinkGuard {
     }
 
     fn note(&self) -> String {
-        if self.by_loop {
-            return "the reasoning block was repeating itself - closing it so the answer can \
-                    start, instead of ending the reply with nothing but thinking in it"
-                .to_string();
-        }
-        format!(
-            "the think budget of {} tokens is spent and the reasoning block is still open - \
-             closing it so the answer can start",
-            self.budget
-        )
+        think_close_note(self.by_loop, self.budget)
     }
 }
 
@@ -3629,6 +3634,91 @@ fn tail_start(s: &str, n: usize) -> usize {
     from
 }
 
+/// What to do after a piece of an upstream reply.
+#[derive(Debug, PartialEq)]
+enum Watch {
+    Go,
+    /// end the reasoning block here and let the answer start; `by_loop`: it was repeating itself
+    CloseThink { by_loop: bool },
+    /// the reply has collapsed into a loop: it ends here
+    Stop,
+}
+
+/// ThinkGuard and LoopGuard for a reply that arrives as TEXT (generate_upstream). An engine may cut its pieces anywhere:
+/// several tokens in one when it drafts, or in the middle of a word. So neither the number of pieces nor the tokens of
+/// each piece say how long the reply is, and a loop's repeats arrive cut differently each time. The text so far is
+/// tokenized whole instead, which gives the engine's own ids, every CHECK_BYTES rather than on every piece.
+struct UpstreamWatch {
+    budget: usize, // 0 = uncapped
+    /// inside an open reasoning block
+    reasoning: bool,
+    /// the block was closed for the model (once a reply, by the budget or a loop)
+    forced: bool,
+    /// where in the text this stream began: the start, or past a forced close (the loop before it does not condemn the
+    /// answer, as Answer::guard_from)
+    from: usize,
+    /// how much of the text the last check saw
+    checked: usize,
+    /// pieces of this stream: the count when there is no tokenizer here to do better
+    pieces: usize,
+    guard: LoopGuard,
+}
+
+impl UpstreamWatch {
+    /// about 24 tokens of prose: how far past the budget, or into a loop's last repeat, a reply can run unseen
+    const CHECK_BYTES: usize = 96;
+    /// longer than the longest loop LoopGuard looks for (three blocks of 512 tokens)
+    const TAIL_BYTES: usize = 12 * 1024;
+
+    fn new(p: &GenParams) -> UpstreamWatch {
+        UpstreamWatch { budget: p.think_budget, reasoning: p.think_open, forced: false, from: 0, checked: 0, pieces: 0,
+                        guard: LoopGuard::new(p.loop_reps) }
+    }
+
+    /// None with the host tokenizer: it would open a session on the model for this.
+    fn ids(tok: &Tok, text: &str) -> Option<Vec<u32>> {
+        if let Tok::Local(_) = tok { tok.encode_ids(text, false).ok() } else { None }
+    }
+
+    /// The tokens this stream has produced.
+    fn tokens(&self, tok: &Tok, text: &str) -> usize {
+        Self::ids(tok, &text[self.from..]).map_or(self.pieces, |v| v.len())
+    }
+
+    /// `text` is the reply so far, `piece` its newest part.
+    fn after(&mut self, tok: &Tok, text: &str, piece: &str) -> Watch {
+        self.pieces += 1;
+        if self.reasoning && text[tail_start(text, piece.len() + THINK_CLOSE.len())..].contains(THINK_CLOSE) {
+            self.reasoning = false;
+        }
+        if text.len() - self.checked < Self::CHECK_BYTES {
+            return Watch::Go;
+        }
+        self.checked = text.len();
+        let can_close = self.reasoning && !self.forced;
+        if self.guard.reps > 0 {
+            let tail = &text[self.from.max(tail_start(text, Self::TAIL_BYTES))..];
+            // the last token may be cut short by where the piece ended: the ones before it are settled
+            if Self::ids(tok, tail).is_some_and(|v| self.guard.tripped(&v[..v.len().saturating_sub(1)])) {
+                return if can_close { Watch::CloseThink { by_loop: true } } else { Watch::Stop };
+            }
+        }
+        if can_close && self.budget > 0 && self.tokens(tok, text) >= self.budget {
+            return Watch::CloseThink { by_loop: false };
+        }
+        Watch::Go
+    }
+
+    /// The block was closed: `text` now ends in the closing tag, and a new stream starts behind it.
+    fn closed(&mut self, text: &str) {
+        self.forced = true;
+        self.reasoning = false;
+        self.from = text.len();
+        self.checked = text.len();
+        self.pieces = 0;
+    }
+}
+
 /// The upstream engine's model list (GET /v1/models): that it answers, and that it serves this entry's model.
 fn upstream_models(cfg: &AppConfig) -> Result<Vec<String>, String> {
     let base = cfg.upstream.as_deref().ok_or("this model names no upstream engine")?.trim_end_matches('/');
@@ -3652,10 +3742,11 @@ fn upstream_models(cfg: &AppConfig) -> Result<Vec<String>, String> {
 /// as they are from a model in the guest. The engine samples (temperature, top-p, top-k, the stop strings, the
 /// token cap) and ends on the model's own end-of-turn token.
 ///
-/// The think budget is kept as the guest's own decode keeps it (ThinkGuard): once the reply has spent
-/// `think_budget` tokens inside an open reasoning block, the stream is cut, THINK_CLOSE_TEXT is written after what
-/// came, and a second request continues from the prompt plus everything so far, so the answer starts. Not done
-/// here: speculative decoding by this app (the engine drafts on its own) and images (text only).
+/// The think budget and the loop guard are kept as the guest's own decode keeps them (UpstreamWatch): once the reply
+/// has spent `think_budget` tokens inside an open reasoning block, or repeats itself there, the stream is cut,
+/// THINK_CLOSE_TEXT is written after what came, and a second request continues from the prompt plus everything so far,
+/// so the answer starts. A loop outside the block ends the reply. Not done here: speculative decoding by this app (the
+/// engine drafts on its own) and images (text only).
 fn generate_upstream(
     cfg: &AppConfig,
     tok: &Tok,
@@ -3679,9 +3770,7 @@ fn generate_upstream(
     // everything the reply has produced, emitted as it came: the continuation after a forced close starts from it
     let mut text_out = String::new();
     let (mut first_ms, mut tokens, mut prompt_tokens, mut done_reason) = (None::<u128>, 0usize, ids.len(), String::new());
-    // inside an open reasoning block: the prompt opened one, or the engine hands its reasoning back apart
-    let mut reasoning = p.think_open;
-    let (mut think_tokens, mut forced) = (0usize, false);
+    let mut watch = UpstreamWatch::new(p);
     loop {
         let mut options = serde_json::json!({
             "num_predict": p.max_new.saturating_sub(tokens).max(1), "temperature": p.sample.temperature,
@@ -3695,7 +3784,7 @@ fn generate_upstream(
         let body = serde_json::json!({"model": model, "prompt": format!("{prompt_text}{text_out}"), "raw": true,
                                       "stream": true, "options": options});
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        let (mut line, mut failed, budget_hit, mut sep_think) = (Vec::<u8>::new(), None::<String>, std::cell::Cell::new(false), false);
+        let (mut line, mut failed, cut, mut sep_think) = (Vec::<u8>::new(), None::<String>, std::cell::Cell::new(None::<Watch>), false);
         let mut on_line = |l: &[u8], out: &mut String| -> bool {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(l) else { return true };
             if let Some(e) = v["error"].as_str() {
@@ -3707,8 +3796,9 @@ fn generate_upstream(
             }
             let mut piece = String::new();
             if let Some(th) = v["thinking"].as_str().filter(|t| !t.is_empty()) {
+                // the engine hands its reasoning back apart
                 sep_think = true;
-                reasoning = true;
+                watch.reasoning = true;
                 piece.push_str(th);
             }
             if let Some(r) = v["response"].as_str().filter(|t| !t.is_empty()) {
@@ -3720,18 +3810,13 @@ fn generate_upstream(
                 piece.push_str(r);
             }
             if !piece.is_empty() {
-                let from = tail_start(out, THINK_CLOSE.len());
                 out.push_str(&piece);
                 if !emit(&piece) { return false; }
-                if reasoning {
-                    if out[from..].contains(THINK_CLOSE) {
-                        reasoning = false;
-                    } else {
-                        think_tokens += 1;
-                        if p.think_budget > 0 && think_tokens >= p.think_budget && !forced {
-                            budget_hit.set(true);
-                            return false;
-                        }
+                match watch.after(tok, out, &piece) {
+                    Watch::Go => {}
+                    w => {
+                        cut.set(Some(w));
+                        return false;
                     }
                 }
             }
@@ -3756,19 +3841,24 @@ fn generate_upstream(
                 true
             },
         );
-        if !line.is_empty() && !budget_hit.get() {
+        let was_cut = cut.take();
+        if !line.is_empty() && was_cut.is_none() {
             let l = std::mem::take(&mut line);
             on_line(&l, &mut text_out);
         }
         if let Some(e) = failed {
             return Err(format!("the engine outside the enclave: {e}"));
         }
-        if budget_hit.get() {
-            // the cut stream's tokens are not counted by the engine's final line: count what came
-            tokens += think_tokens;
-            forced = true;
-            reasoning = false;
+        if let Some(w) = was_cut.or_else(|| cut.take()) {
+            // a cut stream has no final line with the engine's own count
+            tokens += watch.tokens(tok, &text_out);
+            let Watch::CloseThink { by_loop } = w else {
+                done_reason = "repetition".into();
+                break;
+            };
+            let _ = status(&think_close_note(by_loop, p.think_budget));
             text_out.push_str(THINK_CLOSE_TEXT);
+            watch.closed(&text_out);
             if !emit(THINK_CLOSE_TEXT) {
                 return Err("client disconnected".into());
             }
@@ -3785,8 +3875,8 @@ fn generate_upstream(
     Ok(GenStats {
         target: tname.to_string(), prompt_tokens, tokens, ids: Vec::new(), load_ms: 0, prefill_ms,
         decode_ms: now_ms() - t0 - prefill_ms,
-        finish_reason: if done_reason == "length" { "length" } else { "stop" },
-        text: text_out, drafted: 0, accepted: 0, think_forced: forced, images: 0, image_pos: 0,
+        finish_reason: match done_reason.as_str() { "length" => "length", "repetition" => "repetition", _ => "stop" },
+        text: text_out, drafted: 0, accepted: 0, think_forced: watch.forced, images: 0, image_pos: 0,
     })
 }
 
@@ -13230,6 +13320,68 @@ mod tests {
         // never the default: after every model the deployment holds
         assert!(all.iter().position(|e| e.cfg.backend == "upstream").unwrap() >= all.len() - 1 || held.is_empty());
         assert_eq!(targets_for(&up[0].cfg, "auto").len(), 1);
+    }
+
+    fn watch_with(budget: usize, reasoning: bool) -> UpstreamWatch {
+        UpstreamWatch { budget, reasoning, forced: false, from: 0, checked: 0, pieces: 0, guard: LoopGuard::new(4) }
+    }
+
+    /// Feed `text` in pieces of the given lengths, in turn, wherever they fall in a word; the first verdict that is not Go.
+    fn feed(w: &mut UpstreamWatch, tok: &Tok, out: &mut String, text: &str, cuts: &[usize]) -> Watch {
+        let (mut at, mut n) = (0, 0);
+        while at < text.len() {
+            let to = (at + cuts[n % cuts.len()]).min(text.len());
+            out.push_str(&text[at..to]);
+            match w.after(tok, out, &text[at..to]) { Watch::Go => {} v => return v }
+            (at, n) = (to, n + 1);
+        }
+        Watch::Go
+    }
+
+    #[test]
+    fn an_upstream_think_budget_counts_tokens_not_pieces() {
+        let tok = test_tokenizer();
+        let varied = "this here no pictures before after caption slot no this pictures here after before slot caption \
+                      here this before no slot pictures caption after no no here after this slot before caption pictures \
+                      slot this after no caption here pictures before before this caption slot after pictures no here ";
+        // half a word a piece, or several words: the same budget either way, to within one check
+        for cuts in [&[2usize, 3][..], &[17, 9, 23]] {
+            let (mut out, mut w) = (String::new(), watch_with(24, true));
+            assert_eq!(feed(&mut w, &tok, &mut out, varied, cuts), Watch::CloseThink { by_loop: false }, "{cuts:?}");
+            let n = w.tokens(&tok, &out);
+            assert!((24..=24 + UpstreamWatch::CHECK_BYTES / 4).contains(&n), "{cuts:?}: {n}");
+            out.push_str(THINK_CLOSE_TEXT);
+            w.closed(&out);
+            assert_eq!(w.tokens(&tok, &out), 0, "the next stream counts from its own start");
+            assert_eq!(feed(&mut w, &tok, &mut out, varied, cuts), Watch::Go, "the budget is spent once");
+        }
+        // the model closing the block itself ends the count, wherever the pieces cut the tag
+        let (mut out, mut w) = (String::new(), watch_with(0, true));
+        for (piece, open) in [("this ", true), ("</thi", true), ("nk> here ", false)] {
+            out.push_str(piece);
+            assert_eq!(w.after(&tok, &out, piece), Watch::Go);
+            assert_eq!(w.reasoning, open, "after {piece:?}");
+        }
+        assert!(!w.forced);
+    }
+
+    #[test]
+    fn an_upstream_loop_closes_the_block_first_and_ends_the_reply_after() {
+        let tok = test_tokenizer();
+        let looped = "this here no pictures before ".repeat(40);
+        // the pieces fall differently on every repeat; the guard must see one block all the same
+        let (mut out, mut w) = (String::new(), watch_with(0, true));
+        assert_eq!(feed(&mut w, &tok, &mut out, &looped, &[5, 13, 8]), Watch::CloseThink { by_loop: true });
+        assert!(w.tokens(&tok, &out) < 80, "caught early, not at the cap: {}", w.tokens(&tok, &out));
+        out.push_str(THINK_CLOSE_TEXT);
+        w.closed(&out);
+        // the answer is not condemned for the loop before it, but its own loop ends the reply
+        assert_eq!(feed(&mut w, &tok, &mut out, "after caption slot here no this ", &[4]), Watch::Go);
+        assert_eq!(feed(&mut w, &tok, &mut out, &looped, &[7, 3]), Watch::Stop);
+        // off means off
+        let (mut out, mut w) = (String::new(), watch_with(0, false));
+        w.guard = LoopGuard::new(0);
+        assert_eq!(feed(&mut w, &tok, &mut out, &looped, &[9]), Watch::Go);
     }
 
     #[test]
