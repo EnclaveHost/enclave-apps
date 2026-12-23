@@ -19,7 +19,12 @@ import (
 
 func main() {
 	if len(os.Args) != 2 {
-		log.Fatal("usage: helper bridge|gateway")
+		log.Fatal("usage: helper bridge|gateway|restore")
+	}
+	if os.Args[1] == "restore" {
+		// /vm/start, before any desktop service: the saved drive laid back over the root (drivestate.go)
+		restoreDrive(func() (map[string]string, error) { return fetchSecrets(secretsURL) }, time.Sleep)
+		return
 	}
 	if os.Args[1] == "bridge" {
 		ln, e := net.Listen("tcp", "127.0.0.1:19080")

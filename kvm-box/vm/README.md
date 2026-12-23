@@ -25,6 +25,15 @@ The platform's init mounts the root read-only under a tmpfs overlay: every write
 power-off. `start` brings up a network card when the platform gives the guest one and runs without when it does
 not.
 
+**The drive across restarts (2026-12-23).** When the deployment's Secrets name `KVMBOX_STATE_URL` (an S3 object,
+path style), `KVMBOX_STATE_ACCESS_KEY_ID`, `KVMBOX_STATE_SECRET_ACCESS_KEY`, optionally `KVMBOX_STATE_REGION`, and
+`KVMBOX_STATE_KEY` (64 hex), the guest keeps its writes there, sealed with AES-256-GCM. vm-init binds the overlay's
+upper layer read-only at `/vm-rw`. `/vm/start` starts the front first, then `helper restore` lays the saved writes
+back over the root before any desktop service starts: files, links, deletions and replaced directories, with owners,
+modes and times. The gateway saves them again when they change (every few minutes, and right after a Moonlight
+pairing). Caches, `/etc/machine-id` and `/etc/resolv.conf` are not kept; neither are running programs or memory. A
+saved drive the key cannot open is left alone, and that boot saves nothing. See `../guest/drivestate.go`.
+
 ## What it does not have
 
 - No GPU. Sunshine encodes in software and the models run on the guest's CPUs. The Shield service and its worker

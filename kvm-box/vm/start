@@ -24,6 +24,14 @@ for p in /sys/class/net/*; do
  break
 done
 printf 'nameserver 10.0.2.3\n' > /etc/resolv.conf
+# The front holds the guest's TLS key and its attestation; it is the only listener the host can reach. It starts first:
+# it is also where this guest's Secrets come from, and the saved drive is laid down from them before any desktop
+# service opens a file (helper restore: the drive kept across restarts in the bucket the Secrets name, drivestate.go).
+# TCP is how a host with a network reaches it, the socket port how a host without one does: the same on every platform.
+/vm/vmfront -listen :8443 -vsock 8443 -upstream 127.0.0.1:8000 -ports /vm/app.ports &
+FRONT=$!
+/helper restore > /tmp/restore.log 2>&1 || echo "VMSTART: the drive restore failed; the drive is as built"
+echo "VMSTART: $(tail -1 /tmp/restore.log)"
 mkdir -p /run/dbus /run/user/1000 /home/desktop/.fluxbox
 chown 1000:1000 /run/user/1000
 chmod 0700 /run/user/1000
@@ -49,6 +57,5 @@ x11vnc -display :0 -localhost -forever -shared -nopw -rfbport 5900 -quiet > /tmp
 websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
 /helper gateway > /tmp/helper.log 2>&1 &
 echo "VMSTART: desktop started, $(grep MemAvailable /proc/meminfo | tr -s ' ')"
-# The front holds the guest's TLS key and its attestation; it is the only listener the host can reach.
-# TCP is how a host with a network reaches it, the socket port how a host without one does: the same on every platform.
-exec /vm/vmfront -listen :8443 -vsock 8443 -upstream 127.0.0.1:8000 -ports /vm/app.ports
+# the guest lives as long as its front: when it ends, this script ends and vm-init powers the guest off
+wait $FRONT
