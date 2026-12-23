@@ -1,0 +1,20 @@
+#!/bin/sh
+# /vm/start of the sia-s3 whole-VM guest (vm-init runs it as PID 1's child; the guest powers off when it exits).
+# The platform's front terminates TLS on 8443 and serves the deployment's Secrets on the loopback; sia-s3 listens on
+# 127.0.0.1:8000 behind it. Outbound TCP (the indexer, Sia hosts) leaves through the host's address translation.
+export PATH=/bin LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /tmp && mount -t tmpfs -o size=64m,mode=1777 tmp /tmp
+ip link set lo up
+ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0 && ip route add default via 10.0.2.2
+echo 'nameserver 10.0.2.3' > /etc/resolv.conf
+echo "VMSTART: sia-s3"
+/vm/vmfront -report auto -upstream 127.0.0.1:8000 -ca-file /etc/ssl/certs/ca-certificates.crt &
+FRONT=$!
+/vm/launch &
+APP=$!
+# the guest lives as long as the front: without it nothing reaches the app
+wait $FRONT
+echo "VMSTOP: the front exited"
+kill $APP 2>/dev/null

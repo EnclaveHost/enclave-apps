@@ -1,0 +1,4 @@
+{"indexer": "https://sia.enclave.host", "appKey": "$SIA_APP_KEY", "region": "auto",
+ "buckets": ["ipfs", "git", "jot", "machines", "kvm-box"],
+ "credentials": [{"accessKeyId": "$S3_ACCESS_KEY_ID", "secretAccessKey": "$S3_SECRET_ACCESS_KEY"},
+                 {"accessKeyId": "$KVMBOX_S3_ACCESS_KEY_ID", "secretAccessKey": "$KVMBOX_S3_SECRET_ACCESS_KEY", "buckets": ["kvm-box"]}]}
