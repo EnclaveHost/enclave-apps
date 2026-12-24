@@ -1824,6 +1824,8 @@ thread_local! {
     /// through their status callback's return value and through the session
     /// verbs (alive); this is the same fact for code that has no return path.
     static CLIENT_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// this request came in while Shield is off (shield_header_off)
+    static SHIELD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// the handle of the response stream a chat answer is written to, so
     /// liveness can be ASKED (check-write) instead of learned from a failed
     /// write. Warm-up prefix work uses the same check so a closed/reloaded
@@ -3111,6 +3113,7 @@ fn open_lookup(
     Ok(MtpRig { tscr: tscr, t_seq: caps.seq, tscr_seq })
 }
 
+#[derive(Clone)]
 struct GenParams {
     max_new: usize,
     sample: SampleParams,
@@ -3544,6 +3547,22 @@ fn generate(
     if cfg.backend == "upstream" {
         return generate_upstream(cfg, tok, prompt, tname, p, emit, status);
     }
+    if let Some(fast) = shield_off_cfg(cfg, prompt, SHIELD_OFF.with(|s| s.get())) {
+        let q = shield_off_params(cfg, p);
+        let began = std::cell::Cell::new(false);
+        let emit_fast = |t: &str| {
+            began.set(true);
+            emit(t)
+        };
+        match generate_upstream(&fast, tok, prompt, "the engine outside the enclave", &q, &emit_fast, status) {
+            Ok(s) => return Ok(s),
+            // it does not answer or is busy: the model runs as it does without it. A reply that has begun is not begun again
+            Err(e) if !began.get() && !CLIENT_GONE.with(|c| c.get()) => {
+                eprintln!("[shield_off_engine] {e}; the request stays with the deployment's own engine");
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let mut ans = Answer {
         out: TextOut::new(tok, emit, &p.stop_strings),
         think: ThinkGuard::new(p.think_budget, p.think_open, tok),
@@ -3734,6 +3753,33 @@ fn upstream_models(cfg: &AppConfig) -> Result<Vec<String>, String> {
         return Err(format!("the engine outside the enclave serves {ids:?}, not {want}"));
     }
     Ok(ids)
+}
+
+/// The entry as a backend "upstream" one, when this request may go to its shield_off_engine (config.rs): Shield is off
+/// by the word of the guest's own front, and the prompt is all text.
+fn shield_off_cfg(cfg: &AppConfig, prompt: &Prompt, off: bool) -> Option<AppConfig> {
+    let e = cfg.shield_off_engine.as_ref().filter(|_| off && prompt.text_only().is_some())?;
+    let mut c = cfg.clone();
+    c.backend = "upstream".into();
+    c.upstream = Some(e.url.clone());
+    c.upstream_model = e.model.clone();
+    Some(c)
+}
+
+/// The request's parameters with that engine's sampling defaults where the request left the entry's in place.
+fn shield_off_params(cfg: &AppConfig, p: &GenParams) -> GenParams {
+    let mut q = p.clone();
+    if let Some(e) = &cfg.shield_off_engine {
+        if let Some(v) = e.rep_penalty.filter(|_| p.sample.rep_penalty == cfg.rep_penalty) { q.sample.rep_penalty = v; }
+        if let Some(v) = e.top_k.filter(|_| p.sample.top_k == cfg.top_k) { q.sample.top_k = v; }
+    }
+    q
+}
+
+/// Did the guest's front say Shield is off for this request? It stamps the header itself on every request and drops what
+/// a client sent; anything but "off" is on.
+fn shield_header_off(values: &[Vec<u8>]) -> bool {
+    matches!(values, [v] if v == b"off")
 }
 
 /// One answer from an engine outside the guest (backend "upstream", see config.rs): the prompt this app built,
@@ -12842,6 +12888,7 @@ struct Component;
 
 impl Guest for Component {
     fn handle(req: IncomingRequest, out: ResponseOutparam) {
+        SHIELD_OFF.with(|s| s.set(shield_header_off(&req.headers().get(&"x-enclave-shield".to_string()))));
         let raw = match config::load_raw() {
             Ok(v) => v,
             Err(e) => return json_err(out, 500, &format!("configuration error: {e}")),
@@ -13300,6 +13347,34 @@ mod tests {
             "model":{"type":"WordLevel","vocab":{"[UNK]":0,"before":1,"after":2,"caption":3,
             "this":4,"no":5,"pictures":6,"here":7,"slot":8},"unk_token":"[UNK]"}}"#;
         Tok::Local(Tokenizer::from_bytes(json.as_bytes()).expect("test tokenizer"))
+    }
+
+    #[test]
+    fn the_shield_off_engine_is_used_only_with_shield_off_and_for_text() {
+        let mut raw: serde_json::Value = serde_json::from_slice(config::APP_CONFIG_JSON).expect("embedded config is JSON");
+        for (k, v) in [("model_volume", serde_json::json!("big")), ("name", serde_json::json!("big-35b")), ("backend", serde_json::json!("ggml")),
+                       ("shield_off_engine", serde_json::json!({"url": "http://fast:80", "model": "m", "rep_penalty": 1.0, "top_k": 40})),
+                       ("models", serde_json::json!({"small": {"name": "small"}}))] { raw[k] = v; }
+        let cfg = config::resolve_entry(&raw, "big", serde_json::json!({})).unwrap();
+        let text = Prompt { parts: vec![], text_ids: vec![1, 2], images: 0, marks: vec![] };
+        let pic = Prompt { parts: vec![], text_ids: vec![1, 2], images: 1, marks: vec![] };
+        assert!(shield_off_cfg(&cfg, &text, false).is_none(), "Shield on: nothing leaves the guest");
+        assert!(shield_off_cfg(&cfg, &pic, true).is_none(), "a picture stays with the deployment's engine");
+        let up = shield_off_cfg(&cfg, &text, true).unwrap();
+        assert_eq!((up.backend.as_str(), up.upstream.as_deref(), up.name.as_str()), ("upstream", Some("http://fast:80"), "big-35b"));
+        // one engine, one model: the other entries do not inherit it
+        let other = config::resolve_entry(&raw, "small", raw["models"]["small"].clone()).unwrap();
+        assert!(other.shield_off_engine.is_none());
+        raw.as_object_mut().unwrap().remove("shield_off_engine");
+        assert!(shield_off_cfg(&config::resolve_entry(&raw, "big", serde_json::json!({})).unwrap(), &text, true).is_none());
+    }
+
+    #[test]
+    fn only_the_fronts_own_off_turns_shield_off() {
+        assert!(shield_header_off(&[b"off".to_vec()]));
+        for v in [vec![], vec![b"on".to_vec()], vec![b"OFF".to_vec()], vec![b"off".to_vec(), b"off".to_vec()], vec![b"".to_vec()]] {
+            assert!(!shield_header_off(&v), "{v:?}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! sampling noise, not cryptography (the platform's wasi:random stays for
 //! things that matter).
 
+#[derive(Clone)]
 pub struct SampleParams {
     pub temperature: f32, // 0 = greedy
     pub top_p: f32,       // nucleus; 1.0 = off
