@@ -186,6 +186,13 @@ pub struct AppConfig {
     /// the model name the upstream engine serves (its /v1/models id); default: this entry's name
     #[serde(default)]
     pub upstream_model: Option<String>,
+    /// A faster engine OUTSIDE the guest for this model while Shield is off, spoken to like backend "upstream". The guest's
+    /// own front says per request whether Shield is off (x-enclave-shield, stamped inside the guest, never the host's
+    /// word); with Shield on, for a prompt with pictures, or when that engine does not take the request, the model
+    /// runs as if this were not here. One model option, whichever engine a machine has. Not inherited by the other
+    /// entries of `models`.
+    #[serde(default)]
+    pub shield_off_engine: Option<ShieldOffEngine>,
     /// the attached model volume (Tinfoil Modelwrap) holding the weights: the
     /// platform mounts it read-only at /models/<model_volume>. Optional file
     /// overrides for non-standard layouts, tried BEFORE the conventional
@@ -521,14 +528,35 @@ pub fn from_value(v: serde_json::Value) -> Result<AppConfig, String> {
 /// on the top-level config, model_volume pinned to the volume the entry is
 /// keyed by. The catalog itself is dropped from the result so a stray
 /// "models" key can never reach serde.
+/// See AppConfig::shield_off_engine.
+#[derive(Deserialize, Clone, Debug)]
+pub struct ShieldOffEngine {
+    /// e.g. "http://fast35:80"
+    pub url: String,
+    /// its /v1/models id; default: the entry's name
+    #[serde(default)]
+    pub model: Option<String>,
+    /// sampling defaults in place of the entry's, where the request does not set its own: a repeat penalty turns the
+    /// engine's device-side sampling off
+    #[serde(default)]
+    pub rep_penalty: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+}
+
 pub fn resolve_entry(
     raw: &serde_json::Value,
     volume: &str,
     entry: serde_json::Value,
 ) -> Result<AppConfig, String> {
+    let own_engine = entry.get("shield_off_engine").is_some();
     let mut merged = merge(raw.clone(), entry);
     if let Some(o) = merged.as_object_mut() {
         o.remove("models");
+        // it serves ONE model, the entry that names it (the top level's own volume keeps the top level's)
+        if !own_engine && raw.get("model_volume").and_then(|v| v.as_str()) != Some(volume) {
+            o.remove("shield_off_engine");
+        }
         o.insert("model_volume".into(), serde_json::Value::String(volume.into()));
     }
     from_value(merged)
